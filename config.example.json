@@ -1,0 +1,11 @@
+{
+  "bridgeRoot": "../local-agent-bridge",
+  "workspace": "./workspace",
+  "stateDirectory": "./.local/state",
+  "productionRoot": null,
+  "providers": {
+    "claude": "claude",
+    "antigravity": "agy",
+    "codex": "codex"
+  }
+}

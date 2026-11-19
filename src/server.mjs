@@ -1,0 +1,253 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { priority, teamStatus, voteOutcome, exportHandoff, latestHandoff } from "./team.mjs";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+
+const production = process.env.BRIDGE_LLM_COLLAB_PRODUCTION || null;
+const workspace = realpathSync(process.env.BRIDGE_WORKSPACE_ROOT);
+const participants = priority;
+const forwarded = new Set([
+  "start_collaboration", "get_collaboration", "list_collaborations",
+  "continue_collaboration", "cancel_collaboration", "record_decision",
+  "acknowledge_handoff", "get_context_capsule", "record_native_chair_turn",
+  "acknowledge_coordinator_wake", "archive_collaboration",
+]);
+const localFields = [
+  "githubBuilder", "githubReview", "issueClaim", "issueTarget", "ciTracking",
+  "verificationCommands", "verificationRole", "workCommands", "worktree", "handoffPath",
+  "browser", "permissionProfile", "deliveryProfile",
+];
+const command = process.env.NODE_BIN;
+const upstream = new Client({ name: "llm-collab", version: "1.0.0" });
+await upstream.connect(new StdioClientTransport({
+  command,
+  args: [join(process.env.BRIDGE_RUNTIME_ROOT, "src/collaboration-bridge.mjs")],
+  cwd: workspace,
+  env: { ...process.env },
+}));
+
+const statusTool = {
+  name: "workspace_status",
+  description: "Return the collaboration checkout, its Git state, and the recorded local production health status.",
+  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  annotations: { readOnlyHint: true },
+};
+
+const checkpointTool = {
+  name: "save_team_handoff",
+  description: "Write a private handoff index, provider records, and any submitted subagent notes for the same collaboration ID before stopping work.",
+  inputSchema: {
+    type: "object",
+    required: ["collaborationId", "summary", "next"],
+    properties: {
+      collaborationId: { type: "string" },
+      summary: { type: "string", minLength: 1 },
+      next: { type: "string", minLength: 1 },
+      notes: { type: "array", items: {
+        type: "object", required: ["name", "notes"],
+        properties: { name: { type: "string" }, notes: { type: "string" } },
+      } },
+    },
+  },
+};
+
+const voteTool = {
+  name: "tally_team_vote",
+  description: "Count one latest valid VOTE: JSON ballot per provider since afterTurn. A reversible technical option wins with two votes and a majority; the result and dissent are recorded.",
+  inputSchema: {
+    type: "object",
+    required: ["collaborationId", "question", "options", "owner", "rollbackPath"],
+    properties: {
+      collaborationId: { type: "string" },
+      afterTurn: { type: "integer", minimum: 0 },
+      question: { type: "string", minLength: 1 },
+      options: { type: "object", minProperties: 2, maxProperties: 10, additionalProperties: { type: "string" } },
+      owner: { type: "string", minLength: 1 },
+      rollbackPath: { type: "string", minLength: 1 },
+    },
+  },
+};
+
+const teamTool = {
+  name: "team_status",
+  description: "Read the 3% handoff threshold, quota observations, and coordinator priority order.",
+  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  annotations: { readOnlyHint: true },
+};
+
+const policy = [
+  "Coordinator priority: available Claude Code, then Antigravity, then Codex. The broker preserves the task below this role.",
+  "At 3% remaining in any observed usage window, stop starting work. Ask your own active subagents to checkpoint their progress and send their own notes; write a combined summary including open checks, files, GPU lock/processes, and next step. Use save_team_handoff in the native coordinator. In delegated turns, emit the structured HANDOFF envelope so the controller receives it. Once safe to yield, another provider can continue the same collaboration.",
+  "On a reversible technical disagreement, each provider should emit one line VOTE: followed by JSON containing choice (an agreed short option id) and reason. The coordinator uses tally_team_vote after the discussion. A tie or fewer than two agreeing votes triggers another bounded discussion or escalation. The user's explicit decisions and required publication or deployment authorization are fixed inputs.",
+].join("\n");
+
+const instructions = [
+  policy,
+  "Use list_collaborations to locate existing work by task ID, get_collaboration for plan and evidence (including latestHandoff), and continue_collaboration for a follow-up on that same ID.",
+  "Use start_collaboration in review mode for a bounded discussion with Codex, Claude and Antigravity. Record the resulting plan and alternatives with record_decision.",
+  "For an authorized implementation, use work mode with the plan, acceptance checks and a stable resumeKey. Keep the other providers on the roster so a confirmed quota failure can transfer the task in place.",
+  "Use workspace_status to find the local checkout and production directory. Changes are prepared in the collaboration checkout.",
+  "Perform any authorized production cutover from the original local client according to the serving AGENTS.md, using that deployment’s local operating procedures. Put the result and evidence paths in record_native_chair_turn or the handoff.",
+].join("\n");
+const server = new Server({ name: "llm-collab", version: "1.0.0" }, {
+  capabilities: { tools: {} },
+  instructions,
+});
+
+server.setRequestHandler(ListToolsRequestSchema, async () => {
+  const result = await upstream.listTools();
+  const tools = result.tools.filter(tool => forwarded.has(tool.name)).map(tool => {
+    const properties = Object.fromEntries(
+      Object.entries(tool.inputSchema.properties || {}).filter(([key]) => !localFields.includes(key)),
+    );
+    if (tool.name === "start_collaboration") {
+      properties.taskBranch = {
+        type: "string",
+        pattern: "^[a-z0-9][a-z0-9-]{0,59}$",
+        description: "Optional name for a private Git checkout for a work task. Use different names for independent parallel tasks.",
+      };
+    }
+    return { ...tool, inputSchema: { ...tool.inputSchema, properties } };
+  });
+  return { tools: [statusTool, teamTool, voteTool, checkpointTool, ...tools] };
+});
+
+function productionHealth() {
+  try { return readFileSync(join(production, "logs/health/STATUS"), "utf8").trim(); }
+  catch { return null; }
+}
+
+function workspaceStatus() {
+  const git = (...args) => execFileSync("git", ["-C", workspace, ...args], {
+    encoding: "utf8", timeout: 5000,
+  }).trim();
+  return {
+    workspace,
+    head: git("rev-parse", "HEAD"),
+    changes: git("status", "--porcelain=v1"),
+    production,
+    health: production ? productionHealth() : null,
+  };
+}
+
+async function localArguments(name, args) {
+  if (name === "start_collaboration" && args.workspace && realpathSync(resolve(workspace, args.workspace)) !== workspace) {
+    throw new Error("Use the registered collaboration workspace.");
+  }
+  if (name === "start_collaboration" && args.agents?.some(agent => !participants.includes(agent))) {
+    throw new Error("Select Codex, Claude or Antigravity.");
+  }
+  const clean = Object.fromEntries(Object.entries(args).filter(([key]) => !localFields.includes(key)));
+  if (name === "start_collaboration") {
+    const { taskBranch } = clean;
+    delete clean.taskBranch;
+    if (taskBranch !== undefined) {
+      if (clean.mode !== "work" || typeof taskBranch !== "string" || !/^[a-z0-9][a-z0-9-]{0,59}$/.test(taskBranch)) {
+        throw new Error("taskBranch requires work mode and a lowercase name containing only letters, digits and hyphens.");
+      }
+      clean.worktree = { taskId: taskBranch, branch: `task/${taskBranch}` };
+    }
+    clean.workspace = workspace;
+    clean.agents ??= participants;
+    if (clean.mode !== "work" && !clean.startAgent && clean.agents.length > 1) {
+      const { quotas } = await teamStatus();
+      const eligible = quotas.filter(entry => clean.agents.includes(entry.provider));
+      clean.startAgent = (eligible.find(entry => entry.status === "ready")
+        ?? eligible.find(entry => entry.status === "unknown"))?.provider;
+      if (!clean.startAgent) throw new Error("All selected providers are at the quota handoff threshold.");
+    }
+    clean.deliveryProfile = "local-only";
+    if (clean.mode === "work") {
+      clean.workProfile = "implement";
+      clean.permissionProfile = "standard";
+    }
+  }
+  if (name === "start_collaboration" && typeof clean.task === "string") clean.task += "\n\n" + policy;
+  if (name === "continue_collaboration") {
+    delete clean.workProfile;
+    if (typeof clean.message === "string") clean.message += "\n\n" + policy;
+  }
+  return clean;
+}
+
+function localResult(result) {
+  return { structuredContent: result, content: [{ type: "text", text: JSON.stringify(result) }] };
+}
+
+async function collaboration(id, afterTurn = 0) {
+  const result = await upstream.callTool({
+    name: "get_collaboration",
+    arguments: { collaborationId: id, detail: "full", includeTurns: 50, afterTurn },
+  });
+  if (result.isError || !result.structuredContent) {
+    throw new Error(result.content?.[0]?.text || "Could not load the collaboration.");
+  }
+  return result.structuredContent;
+}
+
+async function tally(args) {
+  const options = args.options;
+  if (!options || Object.keys(options).length < 2 || Object.keys(options).length > 10
+      || Object.entries(options).some(([id, label]) => !/^[A-Za-z0-9_-]+$/.test(id) || typeof label !== "string" || !label.trim())) {
+    throw new Error("Supply 2–10 options with short distinct IDs and labels.");
+  }
+  const view = await collaboration(args.collaborationId, args.afterTurn);
+  if (["queued", "running", "recovering", "cancelling", "indeterminate"].includes(view.status)) {
+    throw new Error("Wait for the discussion round to stop before counting ballots.");
+  }
+  const outcome = voteOutcome(view.turns, options);
+  if (outcome.winner === null) return localResult({ ...outcome, action: "needs_discussion" });
+  if (view.decisions?.some(decision => decision.question === args.question?.trim() && decision.action === "resolved")) {
+    throw new Error("A decision has already been recorded for this question.");
+  }
+  const result = await upstream.callTool({
+    name: "record_decision",
+    arguments: {
+      collaborationId: args.collaborationId, category: "reversible_technical",
+      question: args.question, alternatives: Object.values(options), decision: options[outcome.winner],
+      confidence: outcome.counts[outcome.winner] / outcome.votes.length,
+      dissent: outcome.votes.filter(vote => vote.choice !== outcome.winner).map(vote => `${vote.voter} → ${vote.choice}: ${vote.reason}`),
+      owner: args.owner, rollbackPath: args.rollbackPath,
+    },
+  });
+  return result.isError ? result : localResult({ ...outcome, ...result.structuredContent });
+}
+
+server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+  try {
+    const args = params.arguments ?? {};
+    if (params.name === statusTool.name) return localResult(workspaceStatus());
+    if (params.name === teamTool.name) return localResult(await teamStatus());
+    if (params.name === voteTool.name) return await tally(args);
+    if (params.name === checkpointTool.name) {
+      if (typeof args.summary !== "string" || !args.summary.trim() || typeof args.next !== "string" || !args.next.trim()) {
+        throw new Error("Handoff progress and next step are required.");
+      }
+      if (args.notes && (!Array.isArray(args.notes) || args.notes.length > 50 ||
+          args.notes.some(note => typeof note?.name !== "string" || typeof note?.notes !== "string"))) {
+        throw new Error("Handoff notes must contain a name and text for each subagent.");
+      }
+      return localResult(await exportHandoff(await collaboration(args.collaborationId), args));
+    }
+    if (!forwarded.has(params.name)) throw new Error("Unknown local collaboration tool.");
+    const result = await upstream.callTool({
+      name: params.name, arguments: await localArguments(params.name, args),
+    });
+    if (params.name === "get_collaboration" && result.structuredContent && !result.isError) {
+      const handoff = await latestHandoff(args.collaborationId);
+      if (handoff) return localResult({ ...result.structuredContent, latestHandoff: handoff });
+    }
+    return result;
+  } catch (error) {
+    return { isError: true, content: [{ type: "text", text: error.message }] };
+  }
+});
+
+const transport = new StdioServerTransport();
+await server.connect(transport);
+process.stdin.on("end", () => upstream.close().catch(() => {}));
