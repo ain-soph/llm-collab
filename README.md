@@ -24,6 +24,8 @@ Edit `config.json` before running the check. Relative paths are resolved from th
 | `providers` | CLI names on PATH or explicit paths for Claude Code, Antigravity and Codex |
 | `productionRoot` | Optional deployment root for reading `logs/health/STATUS` |
 
+Provider models come from each CLI's own configuration. To pin an Antigravity route for every new collaboration, set `AGY_MODEL` in the launcher environment, for example an Orchestrator route `orchestrator:gemini-4-neon-xhigh+gemini-4-hydrogen-xhigh` (needs a Bridge build that understands that syntax); a caller's explicit `models.antigravity` still wins.
+
 Register the same stdio command in all three clients. Use the absolute Node.js, launcher and config paths in client configurations.
 
 ```sh

@@ -155,6 +155,12 @@ async function localArguments(name, args) {
     }
     clean.workspace = workspace;
     clean.agents ??= participants;
+    // The upstream broker uses AGY_MODEL only for deny-rule checks and otherwise launches agy with its
+    // own saved model, so pass it as the explicit Antigravity route unless the caller chose one.
+    const agyModel = process.env.AGY_MODEL?.trim();
+    if (agyModel && clean.agents.includes("antigravity") && !clean.models?.antigravity) {
+      clean.models = { ...clean.models, antigravity: agyModel };
+    }
     if (clean.mode !== "work" && !clean.startAgent && clean.agents.length > 1) {
       const { quotas } = await teamStatus();
       const eligible = quotas.filter(entry => clean.agents.includes(entry.provider));
