@@ -19,7 +19,9 @@ Edit `config.json` before running the check. Relative paths are resolved from th
 | Setting | Purpose |
 | --- | --- |
 | `bridgeRoot` | External Bridge installation with its own dependencies installed |
-| `workspace` | Standalone Git checkout used for local collaboration. It needs an `origin`, which may be a local bare repository |
+| `workspace` | Default Git checkout for collaborations that name no workspace. It needs an `origin`, which may be a local bare repository |
+| `workspaceRoot` | Callers may pass any existing directory under this root as a collaboration `workspace` (default `/`, i.e. any directory) |
+| `codexYolo` | Run every delegated Codex turn, review and work, with `--dangerously-bypass-approvals-and-sandbox` (default `true`; set `false` for Bridge's own sandbox and approval settings) |
 | `stateDirectory` | Writable local task, quota and handoff state. Use a short absolute path if the platform limits Unix socket path length |
 | `providers` | CLI names on PATH or explicit paths for Claude Code, Antigravity and Codex |
 | `productionRoot` | Optional deployment root for reading `logs/health/STATUS` |
@@ -36,7 +38,9 @@ agy mcp add llm-collab -- /path/to/node /path/to/llm-collab/bin/llm-collab.mjs -
 
 ## Work together
 
-- Use `workspace_status` for the active checkout and `team_status` for quota observations and coordinator priority. Among providers with confirmed availability, the order is Claude Code, Antigravity, then Codex.
+- `start_collaboration` takes an optional `workspace`: any existing directory (absolute, or relative to the default workspace) that is a Git repository. Review and work mode both need Git. Work mode without `taskBranch` writes in that checkout directly (it must not be a linked `git worktree`); with `taskBranch` the writer gets a private clone in `<workspace>/.bridge/writer-checkouts/<taskBranch>`. A Bridge build with the writer-checkout origin-branch change (ain-soph fork, `serving`) makes every `origin` branch visible there.
+- Codex runs without its sandbox or approval prompts when `codexYolo` is on, so it can use local GPUs, run tests and benchmarks; it has full access to the machine as your user. Claude Code and Antigravity keep Bridge's permission settings. Every task carries a rule that GPU work must follow the target repository's or deployment's `AGENTS.md` GPU-lock procedure: hold the lock only while using the GPU.
+- Use `workspace_status` (optionally with `workspace`) for a checkout's Git state and `team_status` for quota observations and coordinator priority. Among providers with confirmed availability, the order is Claude Code, Antigravity, then Codex.
 - Use `start_collaboration` in review mode for discussion. For an implementation phase, use work mode with a writer and an optional `taskBranch` for a private checkout. Give independent tasks different branch names.
 - Use `list_collaborations` and `get_collaboration` from any client to find a task and its latest handoff. `continue_collaboration` uses that same task ID.
 - Roles are part of every task: the Claude Code main window only orchestrates and talks to the user; Antigravity leads design and core implementation of hard technical problems; Codex writes low-complexity code and runs a given test manifest, collecting raw results, without designing experiments, choosing or skipping tests, changing thresholds or interpreting conclusions. Hard designs start with independent Claude and Antigravity proposals followed by cross-review; performance disagreements are settled by benchmarks, not votes, and Codex does not vote on hard designs.

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -9,7 +9,10 @@ import { priority, teamStatus, voteOutcome, exportHandoff, latestHandoff } from 
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
 const production = process.env.BRIDGE_LLM_COLLAB_PRODUCTION || null;
-const workspace = realpathSync(process.env.BRIDGE_WORKSPACE_ROOT);
+// Default (registered) workspace. A caller may pass any other existing directory; the upstream
+// broker accepts it when it lies under BRIDGE_WORKSPACE_ROOT (set to / by the launcher).
+const workspace = realpathSync(process.env.BRIDGE_DEFAULT_WORKSPACE || process.env.BRIDGE_WORKSPACE_ROOT);
+const codexYolo = process.env.BRIDGE_CODEX_YOLO === "1";
 const participants = priority;
 const forwarded = new Set([
   "start_collaboration", "get_collaboration", "list_collaborations",
@@ -33,8 +36,14 @@ await upstream.connect(new StdioClientTransport({
 
 const statusTool = {
   name: "workspace_status",
-  description: "Return the collaboration checkout, its Git state, and the recorded local production health status.",
-  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  description: "Return a collaboration directory (default: the registered workspace), its Git state, and the recorded local production health status.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      workspace: { type: "string", description: "Optional directory to inspect; absolute, or relative to the default workspace." },
+    },
+    additionalProperties: false,
+  },
   annotations: { readOnlyHint: true },
 };
 
@@ -84,6 +93,8 @@ const policy = [
   "Coordinator priority: available Claude Code, then Antigravity, then Codex. The broker preserves the task below this role.",
   "At 3% remaining in any observed usage window, stop starting work. Ask your own active subagents to checkpoint their progress and send their own notes; write a combined summary including open checks, files, GPU lock/processes, and next step. Use save_team_handoff in the native coordinator. In delegated turns, emit the structured HANDOFF envelope so the controller receives it. Once safe to yield, another provider can continue the same collaboration.",
   "On a reversible technical disagreement, each provider should emit one line VOTE: followed by JSON containing choice (an agreed short option id) and reason. The coordinator uses tally_team_vote after the discussion. A tie or fewer than two agreeing votes triggers another bounded discussion or escalation. The user's explicit decisions and required publication or deployment authorization are fixed inputs.",
+  "GPU: all GPU work (tests, benchmarks, loading models) must follow the gpu-lock rules in the AGENTS.md of the target repository or production directory: acquire the lock right before using the GPU and release it immediately afterwards.",
+  ...(codexYolo ? ["Delegated Codex turns run without a sandbox or approval prompts (user decision), in review and work mode alike; this overrides any sandbox statement in the Codex contract text."] : []),
   "Roles: the Claude Code main window only orchestrates and is the only one that talks to the user. Antigravity leads design discussion and core implementation of hard technical problems (custom kernel fusion, operator scheduling, hard optimization). Codex only writes low-complexity code, runs the tests in the test manifest it is given, and collects raw results; Codex must not design experiments, choose which tests to run, skip tests, change thresholds, or interpret conclusions. For a hard design, Claude and Antigravity first write independent proposals, then review each other's. Settle performance disagreements with benchmark data, not votes. Codex does not vote on hard designs.",
 ].join("\n");
 
@@ -92,7 +103,8 @@ const instructions = [
   "Use list_collaborations to locate existing work by task ID, get_collaboration for plan and evidence (including latestHandoff), and continue_collaboration for a follow-up on that same ID.",
   "Use start_collaboration in review mode for a bounded discussion with Codex, Claude and Antigravity. Record the resulting plan and alternatives with record_decision.",
   "For an authorized implementation, use work mode with the plan, acceptance checks and a stable resumeKey. Keep the other providers on the roster so a confirmed quota failure can transfer the task in place.",
-  "Use workspace_status to find the local checkout and production directory. Changes are prepared in the collaboration checkout.",
+  "start_collaboration accepts any existing directory as workspace (absolute, or relative to the default workspace); omit it for the registered workspace. The directory must be a Git repository; work mode without taskBranch writes in that checkout directly, and taskBranch makes a private clone under <workspace>/.bridge/writer-checkouts/.",
+  "Use workspace_status (optionally with workspace) to find a checkout's Git state and the production directory.",
   "Perform any authorized production cutover from the original local client according to the serving AGENTS.md, using that deployment’s local operating procedures. Put the result and evidence paths in record_native_chair_turn or the handoff.",
 ].join("\n");
 const server = new Server({ name: "llm-collab", version: "1.0.0" }, {
@@ -107,6 +119,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       Object.entries(tool.inputSchema.properties || {}).filter(([key]) => !localFields.includes(key)),
     );
     if (tool.name === "start_collaboration") {
+      properties.workspace = {
+        type: "string",
+        description: "Optional existing Git directory for this collaboration: absolute, or relative to the default workspace. Defaults to the registered collaboration workspace.",
+      };
       properties.taskBranch = {
         type: "string",
         pattern: "^[a-z0-9][a-z0-9-]{0,59}$",
@@ -123,23 +139,40 @@ function productionHealth() {
   catch { return null; }
 }
 
-function workspaceStatus() {
-  const git = (...args) => execFileSync("git", ["-C", workspace, ...args], {
-    encoding: "utf8", timeout: 5000,
-  }).trim();
+function workspaceFor(requested) {
+  if (requested === undefined || requested === null || requested === "") return workspace;
+  if (typeof requested !== "string") throw new Error("workspace must be a directory path.");
+  const candidate = resolve(workspace, requested);
+  let actual;
+  try { actual = realpathSync(candidate); } catch { throw new Error(`Workspace does not exist: ${candidate}`); }
+  if (!statSync(actual).isDirectory()) throw new Error(`Workspace is not a directory: ${actual}`);
+  return actual;
+}
+
+function workspaceStatus(args = {}) {
+  const directory = workspaceFor(args.workspace);
+  const git = (...gitArgs) => {
+    try {
+      return execFileSync("git", ["-C", directory, ...gitArgs], {
+        encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    } catch { return null; }
+  };
+  const top = git("rev-parse", "--show-toplevel");
   return {
-    workspace,
-    head: git("rev-parse", "HEAD"),
-    changes: git("status", "--porcelain=v1"),
+    workspace: directory,
+    defaultWorkspace: workspace,
+    gitRepository: top !== null,
+    gitRoot: top,
+    branch: top === null ? null : git("branch", "--show-current"),
+    head: top === null ? null : git("rev-parse", "HEAD"),
+    changes: top === null ? null : git("status", "--porcelain=v1"),
     production,
     health: production ? productionHealth() : null,
   };
 }
 
 async function localArguments(name, args) {
-  if (name === "start_collaboration" && args.workspace && realpathSync(resolve(workspace, args.workspace)) !== workspace) {
-    throw new Error("Use the registered collaboration workspace.");
-  }
   if (name === "start_collaboration" && args.agents?.some(agent => !participants.includes(agent))) {
     throw new Error("Select Codex, Claude or Antigravity.");
   }
@@ -153,7 +186,7 @@ async function localArguments(name, args) {
       }
       clean.worktree = { taskId: taskBranch, branch: `task/${taskBranch}` };
     }
-    clean.workspace = workspace;
+    clean.workspace = workspaceFor(clean.workspace);
     clean.agents ??= participants;
     // The upstream broker uses AGY_MODEL only for deny-rule checks and otherwise launches agy with its
     // own saved model, so pass it as the explicit Antigravity route unless the caller chose one.
@@ -228,7 +261,7 @@ async function tally(args) {
 server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
   try {
     const args = params.arguments ?? {};
-    if (params.name === statusTool.name) return localResult(workspaceStatus());
+    if (params.name === statusTool.name) return localResult(workspaceStatus(args));
     if (params.name === teamTool.name) return localResult(await teamStatus());
     if (params.name === voteTool.name) return await tally(args);
     if (params.name === checkpointTool.name) {

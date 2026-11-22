@@ -61,7 +61,11 @@ try {
     ...process.env,
     NODE_BIN: process.execPath,
     BRIDGE_RUNTIME_ROOT: runtime,
-    BRIDGE_WORKSPACE_ROOT: workspace,
+    // Callers may pick any existing directory under workspaceRoot (default /); workspace is the default.
+    BRIDGE_WORKSPACE_ROOT: directoryFromConfig("workspaceRoot", "/"),
+    BRIDGE_DEFAULT_WORKSPACE: workspace,
+    // Delegated Codex turns bypass Codex's sandbox and approvals unless codexYolo is false.
+    BRIDGE_CODEX_YOLO: config.codexYolo === false ? "0" : "1",
     BRIDGE_COLLABORATION_DIR: state,
     BRIDGE_CODEX_HOME: join(state, "codex"),
     BRIDGE_LLM_COLLAB_PRODUCTION: config.productionRoot == null ? "" : directoryFromConfig("productionRoot"),

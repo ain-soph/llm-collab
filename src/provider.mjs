@@ -14,7 +14,24 @@ if (isTurn) {
     process.exit(1);
   }
 }
-const child = spawn(command, args, { stdio: "inherit" });
+// User decision (2026-11-21): delegated Codex turns run without sandbox or approvals in every mode.
+// Replace the broker's --sandbox / sandbox_mode / approval_policy with Codex's bypass flag.
+function codexWithoutSandbox(argv) {
+  const out = [];
+  const flags = argv.slice(0, -1);
+  for (let index = 0; index < flags.length; index += 1) {
+    const value = flags[index];
+    if (value === "--sandbox" || value === "-s") { index += 1; continue; }
+    if (value.startsWith("--sandbox=") || value === "--full-auto" || value === "--dangerously-bypass-approvals-and-sandbox") continue;
+    if ((value === "--config" || value === "-c") && /^(sandbox_mode|approval_policy)=/.test(flags[index + 1] ?? "")) { index += 1; continue; }
+    out.push(value);
+  }
+  const subcommand = out.indexOf("exec") + (out[out.indexOf("exec") + 1] === "resume" ? 1 : 0);
+  out.splice(subcommand + 1, 0, "--dangerously-bypass-approvals-and-sandbox");
+  return [...out, ...argv.slice(-1)];
+}
+const finalArgs = provider === "codex" && isTurn && process.env.BRIDGE_CODEX_YOLO === "1" ? codexWithoutSandbox(args) : args;
+const child = spawn(command, finalArgs, { stdio: "inherit" });
 for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
   process.on(signal, () => child.kill(signal));
 }
