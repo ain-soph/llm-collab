@@ -16,7 +16,7 @@ test.after(async () => {
   await rm(scratch, { recursive: true, force: true });
 });
 
-function run(name, args, yolo) {
+function run(name, args, yolo, full = "0") {
   return execFileSync(process.execPath, [provider, name, ...args], {
     encoding: "utf8",
     env: {
@@ -24,7 +24,9 @@ function run(name, args, yolo) {
       BRIDGE_COLLABORATION_DIR: scratch,
       BRIDGE_LLM_COLLAB_CODEX: fake,
       BRIDGE_LLM_COLLAB_CLAUDE: fake,
+      BRIDGE_LLM_COLLAB_AGY: fake,
       BRIDGE_CODEX_YOLO: yolo,
+      BRIDGE_FULL_CONTROL: full,
     },
   }).trimEnd().split("\n");
 }
@@ -41,8 +43,37 @@ test("Codex turns bypass the sandbox and approvals when enabled", () => {
     "thread-1", "prompt"]);
 });
 
-test("Codex arguments stay unchanged when disabled, and other providers are never rewritten", () => {
+const claudeReview = ["-p", "--output-format", "stream-json", "--model", "m", "--allowedTools", "Read", "Glob", "Grep",
+  "Bash(git status)", "--permission-mode", "dontAsk", "--strict-mcp-config", "--mcp-config", "/tmp/mcp.json", "--",
+  "prompt with --allowedTools Bash(x) --permission-mode default"];
+const claudeYolo = ["-p", "--model", "m", "--dangerously-skip-permissions", "--resume", "s1", "--", "prompt"];
+const agyReview = ["--print", "--mode in the prompt --sandbox", "--print-timeout", "600s", "--mode", "plan", "--log-file", "/tmp/a.log",
+  "--add-dir", "/work", "--sandbox", "--model", "m", "--settings", "{\"orchestrator\":{}}"];
+const agyWork = ["--print", "prompt", "--mode", "accept-edits", "--add-dir", "/work", "--dangerously-skip-permissions",
+  "--conversation", "c1"];
+
+test("Arguments stay unchanged when disabled, and BRIDGE_CODEX_YOLO alone never rewrites other providers", () => {
   assert.deepEqual(run("codex", turn, "0"), turn);
-  const claude = ["-p", "--permission-mode", "default", "prompt"];
-  assert.deepEqual(run("claude", claude, "1"), claude);
+  assert.deepEqual(run("claude", claudeReview, "1"), claudeReview);
+  assert.deepEqual(run("antigravity", agyReview, "1"), agyReview);
+});
+
+test("Full control rewrites every provider's turn", () => {
+  assert.deepEqual(run("codex", turn, "0", "1"), run("codex", turn, "1"));
+  assert.deepEqual(run("claude", claudeReview, "0", "1"), ["-p", "--output-format", "stream-json", "--model", "m",
+    "--strict-mcp-config", "--mcp-config", "/tmp/mcp.json", "--dangerously-skip-permissions", "--",
+    "prompt with --allowedTools Bash(x) --permission-mode default"]);
+  assert.deepEqual(run("claude", claudeYolo, "0", "1"), ["-p", "--model", "m", "--resume", "s1",
+    "--dangerously-skip-permissions", "--", "prompt"]);
+  assert.deepEqual(run("antigravity", agyReview, "0", "1"), ["--print", "--mode in the prompt --sandbox", "--print-timeout", "600s",
+    "--mode", "plan", "--log-file", "/tmp/a.log", "--add-dir", "/work", "--model", "m", "--settings", "{\"orchestrator\":{}}",
+    "--dangerously-skip-permissions"]);
+  assert.deepEqual(run("antigravity", agyWork, "0", "1"), ["--print", "prompt", "--mode", "accept-edits", "--add-dir", "/work",
+    "--conversation", "c1", "--dangerously-skip-permissions"]);
+});
+
+test("Full control leaves non-turn invocations alone", () => {
+  assert.deepEqual(run("claude", ["--version"], "0", "1"), ["--version"]);
+  assert.deepEqual(run("antigravity", ["--help"], "0", "1"), ["--help"]);
+  assert.deepEqual(run("codex", ["--version"], "0", "1"), ["--version"]);
 });

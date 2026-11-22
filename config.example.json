@@ -2,6 +2,7 @@
   "bridgeRoot": "../local-agent-bridge",
   "workspace": "./workspace",
   "workspaceRoot": "/",
+  "fullControl": true,
   "codexYolo": true,
   "stateDirectory": "./.local/state",
   "productionRoot": null,

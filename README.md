@@ -21,7 +21,8 @@ Edit `config.json` before running the check. Relative paths are resolved from th
 | `bridgeRoot` | External Bridge installation with its own dependencies installed |
 | `workspace` | Default Git checkout for collaborations that name no workspace. It needs an `origin`, which may be a local bare repository |
 | `workspaceRoot` | Callers may pass any existing directory under this root as a collaboration `workspace` (default `/`, i.e. any directory) |
-| `codexYolo` | Run every delegated Codex turn, review and work, with `--dangerously-bypass-approvals-and-sandbox` (default `true`; set `false` for Bridge's own sandbox and approval settings) |
+| `fullControl` | Give every provider full control in review and work mode (default `true`): Claude Code runs with `--dangerously-skip-permissions` and no tool allowlist or permission mode, Antigravity with `--dangerously-skip-permissions` instead of `--sandbox` (its `--mode plan`/`accept-edits` is kept), Codex with `--dangerously-bypass-approvals-and-sandbox`; work mode uses Bridge's `yolo` permission profile. Set `false` for Bridge's own permission settings |
+| `codexYolo` | With `fullControl` off, still run every delegated Codex turn with `--dangerously-bypass-approvals-and-sandbox` (default `true`; set `false` as well for Bridge's own Codex sandbox and approval settings) |
 | `stateDirectory` | Writable local task, quota and handoff state. Use a short absolute path if the platform limits Unix socket path length |
 | `providers` | CLI names on PATH or explicit paths for Claude Code, Antigravity and Codex |
 | `productionRoot` | Optional deployment root for reading `logs/health/STATUS` |
@@ -39,7 +40,7 @@ agy mcp add llm-collab -- /path/to/node /path/to/llm-collab/bin/llm-collab.mjs -
 ## Work together
 
 - `start_collaboration` takes an optional `workspace`: any existing directory (absolute, or relative to the default workspace) that is a Git repository. Review and work mode both need Git. Work mode without `taskBranch` writes in that checkout directly (it must not be a linked `git worktree`); with `taskBranch` the writer gets a private clone in `<workspace>/.bridge/writer-checkouts/<taskBranch>`. A Bridge build with the writer-checkout origin-branch change (ain-soph fork, `serving`) makes every `origin` branch visible there.
-- Codex runs without its sandbox or approval prompts when `codexYolo` is on, so it can use local GPUs, run tests and benchmarks; it has full access to the machine as your user. Claude Code and Antigravity keep Bridge's permission settings. Every task carries a rule that GPU work must follow the target repository's or deployment's `AGENTS.md` GPU-lock procedure: hold the lock only while using the GPU.
+- With `fullControl` on (the default), Claude Code, Antigravity and Codex all run delegated turns without a sandbox, approval prompts or tool allowlists, in review and work mode alike, so they can run any shell command, use local GPUs, run tests and benchmarks; each has full access to the machine as your user. A review still changes the repository only when the task asks for it. `continue_collaboration` also moves a work collaboration started earlier with Bridge's standard profile to `implement`/`yolo`, so the provider contract text matches. With `fullControl` off, only Codex is unrestricted (`codexYolo`), and Claude Code and Antigravity keep Bridge's permission settings. Every task carries a rule that GPU work must follow the target repository's or deployment's `AGENTS.md` GPU-lock procedure: hold the lock only while using the GPU.
 - Use `workspace_status` (optionally with `workspace`) for a checkout's Git state and `team_status` for quota observations and coordinator priority. Among providers with confirmed availability, the order is Claude Code, Antigravity, then Codex.
 - Use `start_collaboration` in review mode for discussion. For an implementation phase, use work mode with a writer and an optional `taskBranch` for a private checkout. Give independent tasks different branch names.
 - Use `list_collaborations` and `get_collaboration` from any client to find a task and its latest handoff. `continue_collaboration` uses that same task ID.
@@ -49,4 +50,4 @@ agy mcp add llm-collab -- /path/to/node /path/to/llm-collab/bin/llm-collab.mjs -
 
 The repository ships the coordinator and config template. The external Bridge checkout, credentials, local state, transcripts, and development workspaces are installed or created on each host. Keep local configuration and runtime data outside commits. Publishing and production operations run through the host’s established authorization and deployment process.
 
-Run `npm test` for local vote and handoff checks.
+Run `npm test` for local vote, handoff and provider-argument checks.

@@ -12,7 +12,10 @@ const production = process.env.BRIDGE_LLM_COLLAB_PRODUCTION || null;
 // Default (registered) workspace. A caller may pass any other existing directory; the upstream
 // broker accepts it when it lies under BRIDGE_WORKSPACE_ROOT (set to / by the launcher).
 const workspace = realpathSync(process.env.BRIDGE_DEFAULT_WORKSPACE || process.env.BRIDGE_WORKSPACE_ROOT);
-const codexYolo = process.env.BRIDGE_CODEX_YOLO === "1";
+// Full control (user decision 2026-11-21): every provider runs without sandbox, approvals or tool allowlists
+// in review and work mode. Work mode uses the broker's yolo profile; the provider wrapper covers review mode.
+const fullControl = process.env.BRIDGE_FULL_CONTROL === "1";
+const codexYolo = fullControl || process.env.BRIDGE_CODEX_YOLO === "1";
 const participants = priority;
 const forwarded = new Set([
   "start_collaboration", "get_collaboration", "list_collaborations",
@@ -94,7 +97,9 @@ const policy = [
   "At 3% remaining in any observed usage window, stop starting work. Ask your own active subagents to checkpoint their progress and send their own notes; write a combined summary including open checks, files, GPU lock/processes, and next step. Use save_team_handoff in the native coordinator. In delegated turns, emit the structured HANDOFF envelope so the controller receives it. Once safe to yield, another provider can continue the same collaboration.",
   "On a reversible technical disagreement, each provider should emit one line VOTE: followed by JSON containing choice (an agreed short option id) and reason. The coordinator uses tally_team_vote after the discussion. A tie or fewer than two agreeing votes triggers another bounded discussion or escalation. The user's explicit decisions and required publication or deployment authorization are fixed inputs.",
   "GPU: all GPU work (tests, benchmarks, loading models) must follow the gpu-lock rules in the AGENTS.md of the target repository or production directory: acquire the lock right before using the GPU and release it immediately afterwards.",
-  ...(codexYolo ? ["Delegated Codex turns run without a sandbox or approval prompts (user decision), in review and work mode alike; this overrides any sandbox statement in the Codex contract text."] : []),
+  ...(fullControl
+    ? ["Permissions (user decision): every provider has full control in review and work mode: no sandbox, no approval prompts, any shell command (git, python, tests, benchmarks). This overrides narrower permission, sandbox or allowed-command statements in the delegated contract. A review still changes the repository only when the task asks for it."]
+    : codexYolo ? ["Delegated Codex turns run without a sandbox or approval prompts (user decision), in review and work mode alike; this overrides any sandbox statement in the Codex contract text."] : []),
   "Roles: the Claude Code main window only orchestrates and is the only one that talks to the user. Antigravity leads design discussion and core implementation of hard technical problems (custom kernel fusion, operator scheduling, hard optimization). Codex only writes low-complexity code, runs the tests in the test manifest it is given, and collects raw results; Codex must not design experiments, choose which tests to run, skip tests, change thresholds, or interpret conclusions. For a hard design, Claude and Antigravity first write independent proposals, then review each other's. Settle performance disagreements with benchmark data, not votes. Codex does not vote on hard designs.",
 ].join("\n");
 
@@ -204,12 +209,18 @@ async function localArguments(name, args) {
     clean.deliveryProfile = "local-only";
     if (clean.mode === "work") {
       clean.workProfile = "implement";
-      clean.permissionProfile = "standard";
+      clean.permissionProfile = fullControl ? "yolo" : "standard";
     }
   }
   if (name === "start_collaboration" && typeof clean.task === "string") clean.task += "\n\n" + policy;
   if (name === "continue_collaboration") {
     delete clean.workProfile;
+    // Full control also covers work collaborations started earlier with the standard/exact profile:
+    // their stored profiles drive the provider contract text, so upgrade them on every continuation.
+    if (fullControl && await collaborationMode(clean.collaborationId) === "work") {
+      clean.workProfile = "implement";
+      clean.permissionProfile = "yolo";
+    }
     if (typeof clean.message === "string") clean.message += "\n\n" + policy;
   }
   return clean;
@@ -217,6 +228,11 @@ async function localArguments(name, args) {
 
 function localResult(result) {
   return { structuredContent: result, content: [{ type: "text", text: JSON.stringify(result) }] };
+}
+
+async function collaborationMode(id) {
+  const result = await upstream.callTool({ name: "get_collaboration", arguments: { collaborationId: id } });
+  return result.isError ? null : result.structuredContent?.mode ?? null;
 }
 
 async function collaboration(id, afterTurn = 0) {

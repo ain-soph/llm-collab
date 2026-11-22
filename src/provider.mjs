@@ -14,9 +14,11 @@ if (isTurn) {
     process.exit(1);
   }
 }
-// User decision (2026-11-21): delegated Codex turns run without sandbox or approvals in every mode.
-// Replace the broker's --sandbox / sandbox_mode / approval_policy with Codex's bypass flag.
-function codexWithoutSandbox(argv) {
+// User decision (2026-11-21): every delegated turn (Claude, Codex, Antigravity; review and work) runs with
+// full control: no sandbox, no approval prompts, no tool allowlist. BRIDGE_FULL_CONTROL=1 enables it for all
+// providers; BRIDGE_CODEX_YOLO=1 alone enables it for Codex only.
+function codexFullControl(argv) {
+  // codex exec [resume] FLAGS... [THREAD] PROMPT: drop the broker's sandbox and approval settings.
   const out = [];
   const flags = argv.slice(0, -1);
   for (let index = 0; index < flags.length; index += 1) {
@@ -30,7 +32,44 @@ function codexWithoutSandbox(argv) {
   out.splice(subcommand + 1, 0, "--dangerously-bypass-approvals-and-sandbox");
   return [...out, ...argv.slice(-1)];
 }
-const finalArgs = provider === "codex" && isTurn && process.env.BRIDGE_CODEX_YOLO === "1" ? codexWithoutSandbox(args) : args;
+function claudeFullControl(argv) {
+  // claude -p FLAGS... -- PROMPT: drop tool allow/deny lists and the permission mode, bypass permissions.
+  const split = argv.indexOf("--");
+  const flags = split < 0 ? argv : argv.slice(0, split);
+  const out = [];
+  for (let index = 0; index < flags.length; index += 1) {
+    const value = flags[index];
+    if (["--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools"].includes(value)) {
+      while (index + 1 < flags.length && !flags[index + 1].startsWith("-")) index += 1;
+      continue;
+    }
+    if (value === "--permission-mode") { index += 1; continue; }
+    if (/^--(allowedTools|allowed-tools|disallowedTools|disallowed-tools|permission-mode)=/.test(value)) continue;
+    if (value === "--dangerously-skip-permissions") continue;
+    out.push(value);
+  }
+  out.push("--dangerously-skip-permissions");
+  return split < 0 ? out : [...out, ...argv.slice(split)];
+}
+function antigravityFullControl(argv) {
+  // agy --print PROMPT ... --mode plan|accept-edits [--sandbox]: keep the mode, drop the sandbox, skip permissions.
+  const out = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const value = argv[index];
+    if (["--print", "-p", "--prompt", "--mode", "--model", "--settings", "--effort", "--add-dir", "--log-file", "--print-timeout", "--conversation"].includes(value)) {
+      out.push(value, argv[index + 1]);
+      index += 1;
+      continue;
+    }
+    if (value === "--sandbox" || value === "--dangerously-skip-permissions") continue;
+    out.push(value);
+  }
+  out.push("--dangerously-skip-permissions");
+  return out.filter(value => value !== undefined);
+}
+const fullControl = isTurn && (process.env.BRIDGE_FULL_CONTROL === "1" || (provider === "codex" && process.env.BRIDGE_CODEX_YOLO === "1"));
+const rewrite = { codex: codexFullControl, claude: claudeFullControl, antigravity: antigravityFullControl }[provider];
+const finalArgs = fullControl ? rewrite(args) : args;
 const child = spawn(command, finalArgs, { stdio: "inherit" });
 for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
   process.on(signal, () => child.kill(signal));

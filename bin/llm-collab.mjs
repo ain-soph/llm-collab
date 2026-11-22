@@ -64,7 +64,10 @@ try {
     // Callers may pick any existing directory under workspaceRoot (default /); workspace is the default.
     BRIDGE_WORKSPACE_ROOT: directoryFromConfig("workspaceRoot", "/"),
     BRIDGE_DEFAULT_WORKSPACE: workspace,
-    // Delegated Codex turns bypass Codex's sandbox and approvals unless codexYolo is false.
+    // Every provider (Claude Code, Antigravity, Codex) runs delegated review and work turns without
+    // sandbox, approval prompts or tool allowlists unless fullControl is false. With fullControl false,
+    // codexYolo (default true) still lifts Codex's sandbox alone.
+    BRIDGE_FULL_CONTROL: config.fullControl === false ? "0" : "1",
     BRIDGE_CODEX_YOLO: config.codexYolo === false ? "0" : "1",
     BRIDGE_COLLABORATION_DIR: state,
     BRIDGE_CODEX_HOME: join(state, "codex"),
