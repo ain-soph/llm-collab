@@ -4,8 +4,9 @@ import { providerPaths, quotaFor, rememberAntigravitySuccess } from "./team.mjs"
 const [provider, ...args] = process.argv.slice(2);
 const command = providerPaths[provider];
 if (!command) throw new Error("Unknown bridge provider.");
+// Bridge runs each delegated Codex turn in its own `codex app-server --stdio` (JSON-RPC) process.
 const isTurn = provider === "codex"
-  ? args.includes("exec") && !args.includes("--help")
+  ? args[0] === "app-server" && args.includes("--stdio") && !args.includes("--help")
   : (args.includes("-p") || args.includes("--print")) && !args.includes("--help");
 if (isTurn) {
   const quota = await quotaFor(provider);
@@ -17,20 +18,31 @@ if (isTurn) {
 // User decision (2026-11-21): every delegated turn (Claude, Codex, Antigravity; review and work) runs with
 // full control: no sandbox, no approval prompts, no tool allowlist. BRIDGE_FULL_CONTROL=1 enables it for all
 // providers; BRIDGE_CODEX_YOLO=1 alone enables it for Codex only.
-function codexFullControl(argv) {
-  // codex exec [resume] FLAGS... [THREAD] PROMPT: drop the broker's sandbox and approval settings.
-  const out = [];
-  const flags = argv.slice(0, -1);
-  for (let index = 0; index < flags.length; index += 1) {
-    const value = flags[index];
-    if (value === "--sandbox" || value === "-s") { index += 1; continue; }
-    if (value.startsWith("--sandbox=") || value === "--full-auto" || value === "--dangerously-bypass-approvals-and-sandbox") continue;
-    if ((value === "--config" || value === "-c") && /^(sandbox_mode|approval_policy)=/.test(flags[index + 1] ?? "")) { index += 1; continue; }
-    out.push(value);
+// Codex settings travel in the app-server protocol, not on the command line, so full control
+// rewrites the client's JSON-RPC requests on their way to Codex: every thread opens with
+// sandbox danger-full-access and approval policy never (the effect of exec's
+// --dangerously-bypass-approvals-and-sandbox), the broker's sandbox_mode/approval_policy config
+// overrides are dropped, and every turn keeps that policy. Everything else passes through.
+const codexThreadMethods = new Set(["thread/start", "thread/resume", "thread/fork"]);
+function codexFullControlMessage(message) {
+  if (!message || typeof message !== "object" || typeof message.method !== "string") return message;
+  if (codexThreadMethods.has(message.method)) {
+    const params = { ...(message.params ?? {}), sandbox: "danger-full-access", approvalPolicy: "never" };
+    if (params.config && typeof params.config === "object") {
+      params.config = Object.fromEntries(Object.entries(params.config).filter(([key]) => key !== "sandbox_mode" && key !== "approval_policy"));
+    }
+    return { ...message, params };
   }
-  const subcommand = out.indexOf("exec") + (out[out.indexOf("exec") + 1] === "resume" ? 1 : 0);
-  out.splice(subcommand + 1, 0, "--dangerously-bypass-approvals-and-sandbox");
-  return [...out, ...argv.slice(-1)];
+  if (message.method === "turn/start") {
+    return { ...message, params: { ...(message.params ?? {}), sandboxPolicy: { type: "dangerFullAccess" }, approvalPolicy: "never" } };
+  }
+  return message;
+}
+function codexFullControlLine(line) {
+  if (!line.trim()) return line;
+  let message;
+  try { message = JSON.parse(line); } catch { return line; }
+  return JSON.stringify(codexFullControlMessage(message));
 }
 function claudeFullControl(argv) {
   // claude -p FLAGS... -- PROMPT: drop tool allow/deny lists and the permission mode, bypass permissions.
@@ -68,11 +80,33 @@ function antigravityFullControl(argv) {
   return out.filter(value => value !== undefined);
 }
 const fullControl = isTurn && (process.env.BRIDGE_FULL_CONTROL === "1" || (provider === "codex" && process.env.BRIDGE_CODEX_YOLO === "1"));
-const rewrite = { codex: codexFullControl, claude: claudeFullControl, antigravity: antigravityFullControl }[provider];
+const rewrite = { codex: argv => argv, claude: claudeFullControl, antigravity: antigravityFullControl }[provider];
 const finalArgs = fullControl ? rewrite(args) : args;
-const child = spawn(command, finalArgs, { stdio: "inherit" });
+const proxyCodex = fullControl && provider === "codex";
+const child = spawn(command, finalArgs, { stdio: proxyCodex ? ["pipe", "inherit", "inherit"] : "inherit" });
 for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
   process.on(signal, () => child.kill(signal));
+}
+if (proxyCodex) {
+  // Client -> Codex: newline-delimited JSON-RPC, rewritten line by line. Codex -> client is the
+  // inherited stdout. Our stdin EOF closes Codex's stdin (it exits), and Codex's exit ends us.
+  let buffer = "";
+  child.stdin.on("error", () => {});
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", chunk => {
+    buffer += chunk;
+    let newline;
+    while ((newline = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, newline);
+      buffer = buffer.slice(newline + 1);
+      if (!child.stdin.destroyed) child.stdin.write(`${codexFullControlLine(line)}\n`);
+    }
+  });
+  process.stdin.on("end", () => {
+    if (buffer && !child.stdin.destroyed) child.stdin.write(codexFullControlLine(buffer));
+    child.stdin.end();
+  });
+  child.on("exit", () => process.stdin.destroy());
 }
 child.on("error", error => { console.error(error.message); process.exitCode = 1; });
 child.on("exit", async (code, signal) => {
