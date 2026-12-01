@@ -19,7 +19,7 @@ const codexYolo = fullControl || process.env.BRIDGE_CODEX_YOLO === "1";
 const participants = priority;
 const forwarded = new Set([
   "start_collaboration", "get_collaboration", "list_collaborations",
-  "continue_collaboration", "cancel_collaboration", "record_decision",
+  "continue_collaboration", "steer_collaboration", "cancel_collaboration", "record_decision",
   "acknowledge_handoff", "get_context_capsule", "record_native_chair_turn",
   "acknowledge_coordinator_wake", "archive_collaboration",
 ]);

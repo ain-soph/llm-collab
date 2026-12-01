@@ -25,49 +25,170 @@ export const providerPaths = {
 const state = process.env.BRIDGE_COLLABORATION_DIR;
 const maxAgeMs = 60_000;
 
-export async function quotaFor(provider) {
-  const collector = (await externalQuotaCollectors())[provider];
+// Quota readings (user decision 2026-11-30): a failed probe does not erase what we knew. Every
+// successful reading is kept in the state file with its windows and each window's reset time; while
+// a window has not reached its reset time, its remaining percentage still counts toward the 3%
+// handoff threshold (usage within a window only grows until it resets, so the old reading is an
+// upper bound on what is left). Only when no window of the last reading is still current, or no
+// reading ever succeeded, is the quota unknown; unknown keeps the old behaviour (the turn may
+// start) but says so in the status and in the provider wrapper's log line.
+const months = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+
+function zoneParts(ms, timeZone) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+    timeZone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric",
+    hour: "numeric", minute: "numeric", second: "numeric",
+  }).formatToParts(new Date(ms)).map(part => [part.type, Number(part.value)]));
+  return { year: parts.year, month: parts.month - 1, day: parts.day, hour: parts.hour % 24, minute: parts.minute, second: parts.second };
+}
+
+function zonedTime({ year, month, day, hour, minute }, timeZone) {
+  // Wall-clock time in timeZone -> epoch ms (two passes settle DST offsets).
+  const wall = Date.UTC(year, month, day, hour, minute);
+  let epoch = wall;
+  for (let pass = 0; pass < 2; pass += 1) {
+    const seen = zoneParts(epoch, timeZone);
+    epoch += wall - Date.UTC(seen.year, seen.month, seen.day, seen.hour, seen.minute, seen.second);
+  }
+  return epoch;
+}
+
+// Claude's /usage gives reset times only as text, for example "Nov 30 at 9pm (America/Los_Angeles)",
+// "Dec 5, 2026 at 2:30pm (Europe/Berlin)" or "9pm (UTC)". Returns epoch ms, or null if unparseable.
+export function parseResetText(text, observedAt = Date.now()) {
+  const match = String(text ?? "").trim().match(
+    /^(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*(?:\(([^)]+)\))?$/i,
+  );
+  if (!match) return null;
+  const [, monthName, dayText, yearText, hourText, minuteText, meridiem, zone] = match;
+  const timeZone = zone?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  let hour = Number(hourText);
+  const minute = Number(minuteText ?? 0);
+  if (hour < 1 || hour > 12 || minute > 59) return null;
+  hour = (hour % 12) + (meridiem.toLowerCase() === "pm" ? 12 : 0);
+  let today;
+  try { today = zoneParts(observedAt, timeZone); } catch { return null; }
+  if (!monthName) {
+    let at = zonedTime({ ...today, hour, minute }, timeZone);
+    if (at <= observedAt) at = zonedTime({ ...zoneParts(observedAt + 86_400_000, timeZone), hour, minute }, timeZone);
+    return at;
+  }
+  const month = months[monthName.toLowerCase()];
+  const day = Number(dayText);
+  if (month === undefined || day < 1 || day > 31) return null;
+  if (yearText) return zonedTime({ year: Number(yearText), month, day, hour, minute }, timeZone);
+  let at = zonedTime({ year: today.year, month, day, hour, minute }, timeZone);
+  // A reset is never far in the past; "Jan 2" read on Dec 30 means next year.
+  if (at < observedAt - 86_400_000) at = zonedTime({ year: today.year + 1, month, day, hour, minute }, timeZone);
+  return at;
+}
+
+// One reading's windows with the time each stops being current: the earlier of the reported reset
+// and observedAt + window length (a window cannot reset later than one window length after any
+// moment inside it), so an unparseable reset text still expires.
+export function readingFromObservation(observation, observedAt) {
+  const windows = [];
+  for (const [name, window] of Object.entries(observation?.windows ?? {})) {
+    if (!Number.isFinite(window?.remainingPercent)) continue;
+    const candidates = [];
+    if (Number.isFinite(window.resetsAt)) candidates.push(window.resetsAt < 1e12 ? window.resetsAt * 1000 : window.resetsAt);
+    else if (window.resetsText) {
+      const parsed = parseResetText(window.resetsText, observedAt);
+      if (parsed !== null) candidates.push(parsed);
+    }
+    if (Number.isFinite(window.windowMinutes) && window.windowMinutes > 0) candidates.push(observedAt + window.windowMinutes * 60_000);
+    windows.push({ name, remainingPercent: window.remainingPercent, resetsAt: candidates.length ? Math.min(...candidates) : null });
+  }
+  return windows.length ? { observedAt, windows } : null;
+}
+
+function statusFrom(remainingPercent) {
+  return remainingPercent === null ? "unknown" : remainingPercent <= handoffThreshold ? "handoff" : "ready";
+}
+
+// Quota from the last successful reading at time now: the windows that have not reset yet.
+export function quotaFromReading(reading, now) {
+  const current = (reading?.windows ?? []).filter(window => Number.isFinite(window.resetsAt) && window.resetsAt > now);
+  if (!current.length) return null;
+  return {
+    remainingPercent: Math.min(...current.map(window => window.remainingPercent)),
+    readingAt: reading.observedAt,
+    validUntil: Math.min(...current.map(window => window.resetsAt)),
+  };
+}
+
+function evaluate(provider, record, now) {
+  const base = { provider, checkedAt: record.checkedAt, disabled: Boolean(record.disabled), lastReading: record.lastReading ?? null };
+  if (record.error) base.error = record.error;
+  if (record.source === "live") {
+    return { ...base, status: statusFrom(record.remainingPercent), remainingPercent: record.remainingPercent, source: "live", readingAt: record.lastReading?.observedAt ?? record.checkedAt };
+  }
+  const fallback = quotaFromReading(record.lastReading, now);
+  if (fallback) {
+    return { ...base, status: statusFrom(fallback.remainingPercent), remainingPercent: fallback.remainingPercent, source: "last-reading", readingAt: fallback.readingAt, validUntil: fallback.validUntil };
+  }
+  return {
+    ...base, status: "unknown", remainingPercent: null, source: "none",
+    unknownReason: record.lastReading ? "every window of the last successful reading has passed its reset time" : "no quota reading has ever succeeded",
+  };
+}
+
+async function writeState(file, record) {
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  await writeFile(tmp, JSON.stringify(record) + "\n", { mode: 0o600 });
+  await rename(tmp, file);
+}
+
+export async function quotaFor(provider, { collectors, now: nowMs } = {}) {
+  const collector = (collectors ?? await externalQuotaCollectors())[provider];
   if (!collector) {
     try {
-      if (provider !== "antigravity") return { provider, status: "unknown", remainingPercent: null };
+      if (provider !== "antigravity") return { provider, status: "unknown", remainingPercent: null, source: "none", unknownReason: "no quota collector for this provider" };
       const recent = JSON.parse(await readFile(join(state, "agy-recent-success.json"), "utf8"));
-      if (Date.now() - recent.at < maxAgeMs) return { provider, status: "ready", remainingPercent: null };
+      if ((nowMs ?? Date.now()) - recent.at < maxAgeMs) return { provider, status: "ready", remainingPercent: null, source: "recent-success" };
     } catch {}
-    return { provider, status: "unknown", remainingPercent: null };
+    return { provider, status: "unknown", remainingPercent: null, source: "none", unknownReason: "no quota collector for this provider" };
   }
   const file = join(state, `quota-${provider}.json`);
   let previous;
   try { previous = JSON.parse(await readFile(file, "utf8")); } catch {}
-  const now = Date.now();
-  if (previous && now - previous.checkedAt < maxAgeMs) return previous;
+  const now = nowMs ?? Date.now();
+  // Records written before last readings were kept have no lastReading; they count as never read.
+  const lastReading = previous?.lastReading ?? null;
+  if (previous && now - previous.checkedAt < maxAgeMs) {
+    // A fresh record from before readings were kept (no source) was a live probe result.
+    const cached = previous.source ? previous : { ...previous, source: Number.isFinite(previous.remainingPercent) ? "live" : "fallback" };
+    return evaluate(provider, cached, now);
+  }
 
-  let remainingPercent = null;
   let disabled = Boolean(previous?.disabled);
+  let record;
   if (!disabled) {
     try {
       const observation = await collector({ command: providerPaths[provider], timeoutMs: 5000 });
-      const percentages = Object.values(observation.windows ?? {}).map(window => window?.remainingPercent).filter(Number.isFinite);
-      if (percentages.length) remainingPercent = Math.min(...percentages);
+      const reading = readingFromObservation(observation, now);
+      if (!reading) throw new Error("the quota probe returned no usage window");
+      record = { checkedAt: now, disabled, source: "live", remainingPercent: Math.min(...reading.windows.map(window => window.remainingPercent)), lastReading: reading };
     } catch (error) {
       disabled = error.permanent === true;
+      record = { checkedAt: now, disabled, source: "fallback", lastReading, error: String(error?.message || error).slice(0, 240) };
     }
+  } else {
+    record = { checkedAt: now, disabled, source: "fallback", lastReading, error: "quota probing is disabled after an unsafe response" };
   }
-  const status = remainingPercent === null ? "unknown" : remainingPercent <= handoffThreshold ? "handoff" : "ready";
-  const result = { provider, status, remainingPercent, checkedAt: now, disabled };
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  await writeFile(tmp, JSON.stringify(result) + "\n", { mode: 0o600 });
-  await rename(tmp, file);
+  const result = evaluate(provider, record, now);
+  await writeState(file, { ...result, source: record.source === "live" ? "live" : result.source });
   return result;
 }
 
 export async function teamStatus() {
-  const quotas = await Promise.all(priority.map(quotaFor));
+  const quotas = await Promise.all(priority.map(provider => quotaFor(provider)));
   return {
     thresholdPercent: handoffThreshold,
     coordinatorPriority: priority,
     coordinatorCandidate: (quotas.find(entry => entry.status === "ready") ?? quotas.find(entry => entry.status === "unknown"))?.provider ?? null,
     quotas,
-    note: "Unknown quota is not proof of eligibility. Confirm availability or let the bridge handle a verified provider failure.",
+    note: "Unknown quota is not proof of eligibility. Confirm availability or let the bridge handle a verified provider failure. source last-reading means the latest probe failed and the most recent successful reading is used until its window resets.",
   };
 }
 

@@ -10,9 +10,19 @@ const isTurn = provider === "codex"
   : (args.includes("-p") || args.includes("--print")) && !args.includes("--help");
 if (isTurn) {
   const quota = await quotaFor(provider);
+  const iso = ms => new Date(ms).toISOString();
+  const lastReading = quota.source === "last-reading"
+    ? ` (latest probe failed: ${quota.error || "unknown error"}; using the last successful reading from ${iso(quota.readingAt)}, current until ${iso(quota.validUntil)})`
+    : "";
+  const log = text => new Promise(resolve => process.stderr.write(`${text}\n`, resolve));
   if (quota.status === "handoff") {
-    await new Promise(resolve => process.stderr.write(`Quota handoff: ${provider} has ${quota.remainingPercent}% remaining. Do not start another turn.\n`, resolve));
+    await log(`Quota handoff: ${provider} has ${quota.remainingPercent}% remaining${lastReading}. Do not start another turn.`);
     process.exit(1);
+  }
+  if (quota.status === "unknown") {
+    await log(`Quota unknown: ${provider} (${quota.unknownReason || quota.error || "no reading"}). Starting the turn; unknown quota is not proof of eligibility.`);
+  } else if (lastReading) {
+    await log(`Quota ${quota.status}: ${provider} has ${quota.remainingPercent}% remaining${lastReading}.`);
   }
 }
 // User decision (2026-11-21): every delegated turn (Claude, Codex, Antigravity; review and work) runs with
