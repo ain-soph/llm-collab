@@ -1,11 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { priority, teamStatus, voteOutcome, exportHandoff, latestHandoff } from "./team.mjs";
+import { verificationArguments, verificationDescriptions, verificationFields, verificationNote } from "./verification.mjs";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
 const production = process.env.BRIDGE_LLM_COLLAB_PRODUCTION || null;
@@ -25,7 +27,7 @@ const forwarded = new Set([
 ]);
 const localFields = [
   "githubBuilder", "githubReview", "issueClaim", "issueTarget", "ciTracking",
-  "verificationCommands", "verificationRole", "workCommands", "worktree", "handoffPath",
+  "workCommands", "worktree", "handoffPath",
   "browser", "permissionProfile", "deliveryProfile",
 ];
 const command = process.env.NODE_BIN;
@@ -125,6 +127,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
     const properties = Object.fromEntries(
       Object.entries(tool.inputSchema.properties || {}).filter(([key]) => !localFields.includes(key)),
     );
+    // Verification fields are forwarded for work collaborations only (see verification.mjs).
+    for (const key of verificationFields) {
+      if (properties[key]) properties[key] = { ...properties[key], description: verificationDescriptions[key] };
+    }
     if (tool.name === "start_collaboration") {
       properties.workspace = {
         type: "string",
@@ -179,11 +185,29 @@ function workspaceStatus(args = {}) {
   };
 }
 
+// Bridge's own check for verification commands that would re-enter a provider's capacity pool
+// (a turn running `codex ...` on Codex fails as a self-deadlock). Reused to reject them up front.
+let reenteringCheck;
+async function reentering() {
+  if (reenteringCheck === undefined) {
+    try {
+      const module = await import(pathToFileURL(join(process.env.BRIDGE_RUNTIME_ROOT, "src/provider-concurrency.mjs")).href);
+      const check = module.verificationCommandsReenteringPool;
+      reenteringCheck = typeof check === "function"
+        ? (provider, verificationCommands) => check({ provider, verificationCommands })
+        : null;
+    } catch { reenteringCheck = null; }
+  }
+  return reenteringCheck;
+}
+
 async function localArguments(name, args) {
   if (name === "start_collaboration" && args.agents?.some(agent => !participants.includes(agent))) {
     throw new Error("Select Codex, Claude or Antigravity.");
   }
-  const clean = Object.fromEntries(Object.entries(args).filter(([key]) => !localFields.includes(key)));
+  const clean = Object.fromEntries(Object.entries(args).filter(([key]) => !localFields.includes(key) && !verificationFields.includes(key)));
+  const verificationSupplied = verificationFields.some(key => args[key] !== undefined && args[key] !== null);
+  let verification = { forward: {}, commands: [] };
   if (name === "start_collaboration") {
     const { taskBranch } = clean;
     delete clean.taskBranch;
@@ -213,17 +237,32 @@ async function localArguments(name, args) {
       clean.workProfile = "implement";
       clean.permissionProfile = fullControl ? "yolo" : "standard";
     }
+    if (verificationSupplied) {
+      verification = verificationArguments(args, { mode: clean.mode, providers: clean.agents, reentering: await reentering() });
+    }
+    Object.assign(clean, verification.forward);
   }
-  if (name === "start_collaboration" && typeof clean.task === "string") clean.task += "\n\n" + policy;
+  if (name === "start_collaboration" && typeof clean.task === "string") {
+    clean.task = [clean.task, verificationNote(verification.commands), policy].filter(Boolean).join("\n\n");
+  }
   if (name === "continue_collaboration") {
     delete clean.workProfile;
+    const current = fullControl || verificationSupplied ? await collaborationSummary(clean.collaborationId) : null;
     // Full control also covers work collaborations started earlier with the standard/exact profile:
     // their stored profiles drive the provider contract text, so upgrade them on every continuation.
-    if (fullControl && await collaborationMode(clean.collaborationId) === "work") {
+    if (fullControl && current?.mode === "work") {
       clean.workProfile = "implement";
       clean.permissionProfile = "yolo";
     }
-    if (typeof clean.message === "string") clean.message += "\n\n" + policy;
+    if (verificationSupplied) {
+      verification = verificationArguments(args, {
+        mode: current?.mode, providers: current?.agents?.length ? current.agents : participants, reentering: await reentering(),
+      });
+      Object.assign(clean, verification.forward);
+    }
+    if (typeof clean.message === "string") {
+      clean.message = [clean.message, verificationNote(verification.commands), policy].filter(Boolean).join("\n\n");
+    }
   }
   return clean;
 }
@@ -232,9 +271,9 @@ function localResult(result) {
   return { structuredContent: result, content: [{ type: "text", text: JSON.stringify(result) }] };
 }
 
-async function collaborationMode(id) {
+async function collaborationSummary(id) {
   const result = await upstream.callTool({ name: "get_collaboration", arguments: { collaborationId: id } });
-  return result.isError ? null : result.structuredContent?.mode ?? null;
+  return result.isError ? null : result.structuredContent ?? null;
 }
 
 async function collaboration(id, afterTurn = 0) {
