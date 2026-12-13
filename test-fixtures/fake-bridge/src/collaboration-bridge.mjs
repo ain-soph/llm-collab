@@ -22,6 +22,8 @@ const tools = [
 const collaborations = {
   "bridge-work": { mode: "work", agents: ["codex", "claude"] },
   "bridge-review": { mode: "review", agents: ["claude", "antigravity", "codex"] },
+  "bridge-fable": { mode: "review", agents: ["claude", "antigravity", "codex"], models: { claude: "claude-fable-5-2" } },
+  "bridge-local": { mode: "work", agents: ["local", "claude"], models: { claude: "claude-sonnet-5-5" } },
 };
 const server = new Server({ name: "fake-bridge", version: "1.0.0" }, { capabilities: { tools: {} } });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
@@ -30,7 +32,9 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
   if (params.name === "get_collaboration") {
     const found = collaborations[params.arguments.collaborationId];
     if (!found) return { isError: true, content: [{ type: "text", text: "not found" }] };
-    const view = { id: params.arguments.collaborationId, ...found };
+    // like Bridge: the compact status view omits models; detail "full" has them
+    const { models, ...compact } = found;
+    const view = { id: params.arguments.collaborationId, ...(params.arguments.detail === "full" ? found : compact) };
     return { structuredContent: view, content: [{ type: "text", text: JSON.stringify(view) }] };
   }
   const result = { ok: true };

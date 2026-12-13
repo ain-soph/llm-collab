@@ -16,6 +16,11 @@ const workspace = join(scratch, "ws");
 execFileSync("git", ["init", "-q", workspace]);
 const log = join(scratch, "bridge.log");
 await writeFile(log, "");
+// gpu-lock status as the local-worker guard reads it (31000 MB of shared headroom beside the resident model)
+const gpuStatus = join(scratch, "gpu-status.txt");
+await writeFile(gpuStatus, "free (0 of 82032 MB reserved)\nqueue:\nresident: qwen4-35b-a3b 51000 MB; shared shares beside them at most 31000 MB in all while users are around (pool 82032 MB)\nllama-swap: placeholders 0 MB held\n");
+const fakeGpuLock = join(scratch, "gpu-lock");
+await writeFile(fakeGpuLock, `#!/bin/sh\ncat ${gpuStatus}\n`, { mode: 0o755 });
 const client = new Client({ name: "server-test", version: "1.0.0" });
 await client.connect(new StdioClientTransport({
   command: process.execPath,
@@ -24,7 +29,7 @@ await client.connect(new StdioClientTransport({
   env: {
     ...process.env, NODE_BIN: process.execPath, BRIDGE_RUNTIME_ROOT: fixture, BRIDGE_DEFAULT_WORKSPACE: workspace,
     BRIDGE_WORKSPACE_ROOT: "/", BRIDGE_FULL_CONTROL: "1", BRIDGE_COLLABORATION_DIR: join(scratch, "state"),
-    FAKE_BRIDGE_LOG: log, AGY_MODEL: "",
+    FAKE_BRIDGE_LOG: log, AGY_MODEL: "", LOCAL_WORKER_GPU_LOCK: fakeGpuLock, BRIDGE_CLAUDE_FABLE_AUTHORIZATION: "standing",
   },
   stderr: "ignore",
 }));
@@ -125,19 +130,123 @@ test("continue forwards verification fields for a work collaboration only", asyn
   assert.equal(reviewPlain.forwarded.permissionProfile, undefined);
 });
 
-test("the role policy gives Codex an executor tier and a voting design tier (user decision 2026-12-13)", () => {
+test("the role policy: L1 local worker then Claude Sonnet, four equal L3 participants (user decisions 2026-12-13)", () => {
   const instructions = client.getInstructions();
-  assert.match(instructions, /default executor tier \(gpt-6\.2-sol\) only writes low-complexity code/);
-  assert.match(instructions, /design tier \(Codex Astra: gpt-6\.3-astra at xhigh, selected per collaboration with models\.codex and reasoningEffort\.codex\)/);
-  assert.match(instructions, /may co-design test manifests, and votes/);
-  assert.match(instructions, /Claude, Antigravity and Codex Astra first write independent proposals/);
+  assert.match(instructions, /L1 chores \([^)]*\) go first to the local worker \(provider local/);
+  assert.match(instructions, /when it cannot take a task they go to Claude Sonnet \(claude-sonnet-5-5/);
+  assert.match(instructions, /Both are executors only/);
+  assert.match(instructions, /must not design experiments, choose which tests to run, skip tests, change thresholds, or draw conclusions, and the orchestrator verifies their output/);
+  assert.match(instructions, /small GPU jobs that fit beside the resident model are fine \(it runs them with gpu-share MB -- COMMAND/);
+  assert.match(instructions, /anything needing an exclusive gpu-lock share \(benchmarks, speed tests, lsw-apply, deployment, restarts, llama-swap config or model swaps\), a GPU share above the shared headroom, GPU work longer than its 60-minute limit, network or installs goes to Claude Sonnet/);
+  assert.match(instructions, /four equal participants: Claude \(Opus\), Antigravity, Codex Astra \(gpt-6\.3-astra at xhigh\) and Fable \(claude-fable-5-2 at high effort/);
+  assert.match(instructions, /writes an independent proposal, reviews the others' proposals and implementations/);
+  assert.match(instructions, /Antigravity, Codex Astra and Fable are used only for such hard technical work, never for chores/);
   assert.match(instructions, /Settle performance disagreements with benchmark data, not votes\./);
-  assert.doesNotMatch(instructions, /Codex does not vote/);
+  assert.match(instructions, /The local worker never votes\./);
+  assert.match(instructions, /give it Fable \(models\.claude claude-fable-5-2\) and take part as Claude \(Opus\) through the native chair/);
+  for (const gone of [/gpt-6\.2-sol/, /Codex Sol/, /executor tier/, /two tiers/, /advisor/i, /Fable[^.]*(review(er)? only|gate)/]) {
+    assert.doesNotMatch(instructions, gone);
+  }
 });
 
 test("delegated tasks carry the same role policy", async () => {
   const { forwarded } = await call("start_collaboration", { task: "Design it.", mode: "review", agents: ["codex"] });
   assert.match(forwarded.task, /^Design it\./);
-  assert.match(forwarded.task, /Codex has two tiers\./);
-  assert.doesNotMatch(forwarded.task, /Codex does not vote/);
+  assert.match(forwarded.task, /four equal participants/);
+  assert.doesNotMatch(forwarded.task, /Codex has two tiers/);
+});
+
+test("local worker: a work lane gets Claude Sonnet on standby; review keeps the roster", async () => {
+  const lane = await call("start_collaboration", { task: "Rename foo to bar and run pytest -q.", mode: "work", agents: ["local"] });
+  assert.ok(!lane.result.isError, JSON.stringify(lane.result));
+  assert.deepEqual(lane.forwarded.agents, ["local", "claude"]);
+  assert.equal(lane.forwarded.writer, "local");
+  assert.equal(lane.forwarded.startAgent, "local");
+  assert.deepEqual(lane.forwarded.models, { claude: "claude-sonnet-5-5" });
+  assert.deepEqual(lane.forwarded.reasoningEffort, { claude: "medium" });
+  assert.equal("gpu" in lane.forwarded || "l1Fallback" in lane.forwarded, false);
+
+  const kept = await call("start_collaboration", {
+    task: "Do it.", mode: "work", agents: ["local", "claude"], models: { claude: "claude-opus-5-5", local: "qwen4-35b-a3b-uncensored" },
+    reasoningEffort: { claude: "high" },
+  });
+  assert.deepEqual(kept.forwarded.models, { claude: "claude-opus-5-5", local: "qwen4-35b-a3b-uncensored" });
+  assert.deepEqual(kept.forwarded.reasoningEffort, { claude: "high" });
+
+  const strict = await call("start_collaboration", { task: "Do it.", mode: "work", agents: ["local"], l1Fallback: false });
+  assert.deepEqual(strict.forwarded.agents, ["local"]);
+  assert.equal(strict.forwarded.models, undefined);
+
+  const otherWriter = await call("start_collaboration", { task: "Do it.", mode: "work", agents: ["claude", "local"] });
+  assert.deepEqual(otherWriter.forwarded.agents, ["claude", "local"]);
+  assert.equal(otherWriter.forwarded.writer, undefined);
+
+  const review = await call("start_collaboration", { task: "Check the diff.", mode: "review", agents: ["local", "claude"], startAgent: "claude" });
+  assert.ok(!review.result.isError, review.result.content?.[0]?.text);
+  assert.deepEqual(review.forwarded.agents, ["local", "claude"]);
+  assert.equal(review.forwarded.writer, undefined);
+
+  const unknown = await call("start_collaboration", { task: "Do it.", agents: ["ollama"] });
+  assert.equal(unknown.result.isError, true);
+  assert.match(unknown.result.content[0].text, /local worker \(local\)/);
+});
+
+test("local worker GPU guard: small declared shares pass, exclusive / oversized / long / llama-swap work goes to Claude Sonnet", async () => {
+  const allowed = [
+    { task: "Run python3 eval.py on the 2B model.\nGPU: 6000 MB, 20 min" },
+    { task: "Run the eval.", gpu: { mb: 29000 } },
+    { task: "No GPU here.\nGPU: none" },
+    { task: "Run `gpu-share 4000 -- python3 eval.py` and save the output." },
+    { task: "Lint it.", verificationCommands: ["gpu-lock status"] },
+  ];
+  for (const extra of allowed) {
+    const { result, calls } = await call("start_collaboration", { mode: "work", agents: ["local"], ...extra });
+    assert.ok(!result.isError, `${JSON.stringify(extra)} -> ${result.content?.[0]?.text}`);
+    assert.equal(calls.filter(entry => entry.name === "start_collaboration").length, 1);
+  }
+  const refused = [
+    [{ task: "Benchmark decode speed.", gpu: { mb: "exclusive" } }, /declares an exclusive GPU need/],
+    [{ task: "Measure tok/s.\nGPU: exclusive" }, /declares an exclusive GPU need/],
+    [{ task: "Run the eval.", gpu: { mb: 40000 } }, /above the local worker's cap of 29999 MB/],
+    [{ task: "Train it.", gpu: { mb: 8000, minutes: 240 } }, /longer than the local worker's 60-minute limit/],
+    [{ task: "Run ~/llm-serving/bin/gpu-lock acquire bench all, then the benchmark." }, /exclusive gpu-lock share/],
+    [{ task: "Run gpu-lock run bench --lease-min 30 -- python3 bench.py" }, /exclusive gpu-lock share/],
+    [{ task: "Apply the config with lsw-apply qwen." }, /lsw-apply/],
+    [{ task: "Unload it: curl -X POST $U/api/models/unload/qwen4-35b-a3b" }, /llama-swap pause\/resume\/unload/],
+    [{ task: "Run the eval.", verificationCommands: ["gpu-lock run ev 40000 -- python3 ev.py"] }, /verification command `gpu-lock run ev 40000/],
+  ];
+  for (const [extra, pattern] of refused) {
+    const { result, calls } = await call("start_collaboration", { mode: "work", agents: ["local"], ...extra });
+    assert.equal(result.isError, true, JSON.stringify(extra));
+    assert.match(result.content[0].text, pattern);
+    assert.match(result.content[0].text, /use Claude Sonnet instead: start_collaboration with agents \["claude"\], models\.claude "claude-sonnet-5-5"/);
+    assert.equal(calls.length, 0);
+  }
+  // The guard applies only when the local worker is on the roster.
+  const claude = await call("start_collaboration", { task: "Measure tok/s.\nGPU: exclusive", mode: "work", agents: ["claude"] });
+  assert.ok(!claude.result.isError);
+  // and on continuation of a local collaboration
+  const next = await call("continue_collaboration", { collaborationId: "bridge-local", message: "Now run lsw-apply." });
+  assert.equal(next.result.isError, true);
+  assert.match(next.result.content[0].text, /lsw-apply/);
+  const fine = await call("continue_collaboration", { collaborationId: "bridge-local", message: "Fix the lint errors." });
+  assert.ok(!fine.result.isError);
+});
+
+test("Fable under the standing authorization: allowClaudeFable only when Claude is routed to Fable, also on continuation", async () => {
+  const fable = await call("start_collaboration", {
+    task: "Design the fused kernel.", mode: "review", agents: ["claude", "antigravity", "codex"], startAgent: "claude",
+    models: { claude: "claude-fable-5-2", codex: "gpt-6.3-astra" }, reasoningEffort: { claude: "high", codex: "xhigh" },
+  });
+  assert.equal(fable.forwarded.allowClaudeFable, true);
+  const opus = await call("start_collaboration", { task: "Design it.", mode: "review", agents: ["claude", "codex"], startAgent: "claude" });
+  assert.equal("allowClaudeFable" in opus.forwarded, false);
+  const fallback = await call("start_collaboration", { task: "Design it.", mode: "review", agents: ["claude"], modelFallbacks: { claude: ["claude-fable-5-2"] } });
+  assert.equal(fallback.forwarded.allowClaudeFable, true);
+  const explicitOff = await call("start_collaboration", { task: "Design it.", mode: "review", agents: ["claude"], models: { claude: "claude-fable-5-2" }, allowClaudeFable: false });
+  assert.equal(explicitOff.forwarded.allowClaudeFable, false);
+  const resumed = await call("continue_collaboration", { collaborationId: "bridge-fable", message: "Review the others." });
+  assert.equal(resumed.forwarded.allowClaudeFable, true);
+  const plain = await call("continue_collaboration", { collaborationId: "bridge-review", message: "Next." });
+  assert.equal("allowClaudeFable" in plain.forwarded, false);
 });

@@ -145,6 +145,51 @@ test("the provider wrapper blocks a turn on a last reading at 2% and logs unknow
   assert.match(unknown.stderr, /Quota unknown: claude \(no quota reading has ever succeeded\)\. Starting the turn/);
 });
 
+test("Fable turns are gated by the Fable week as well; Opus/Sonnet turns only by the general windows", async () => {
+  await rm(stateFile("claude"), { force: true });
+  const observation = (fableLeft) => ({
+    windows: { week: { remainingPercent: 89, windowMinutes: 10_080, resetsAt: null, resetsText: null } },
+    modelWindows: { fable: { remainingPercent: fableLeft, windowMinutes: 10_080, resetsAt: null, resetsText: null } },
+  });
+  const general = await quotaFor("claude", { collectors: { claude: () => observation(2) }, ...at(t0) });
+  assert.equal(general.status, "ready");
+  assert.equal(general.remainingPercent, 89);
+  const fable = await quotaFor("claude", { collectors: { claude: () => observation(2) }, ...at(t0 + 1000), model: "fable" });
+  assert.equal(fable.status, "handoff");
+  assert.equal(fable.remainingPercent, 2);
+  // the last reading keeps both while the probe fails
+  const fallback = await quotaFor("claude", { collectors: { claude: failing }, ...at(t0 + 2 * minute), model: "fable" });
+  assert.equal(fallback.status, "handoff");
+  assert.equal(fallback.source, "last-reading");
+  assert.equal((await quotaFor("claude", { collectors: { claude: failing }, ...at(t0 + 3 * minute) })).status, "ready");
+  // no Fable line in the reading: the general windows decide
+  await rm(stateFile("claude"), { force: true });
+  const noFable = await quotaFor("claude", { collectors: { claude: () => ({ windows: observation(50).windows }) }, ...at(t0), model: "fable" });
+  assert.equal(noFable.remainingPercent, 89);
+});
+
+test("the provider wrapper blocks a Fable turn at an exhausted Fable week and still starts Opus turns", async () => {
+  const provider = fileURLToPath(new URL("../src/provider.mjs", import.meta.url));
+  const runtime = join(scratch, "runtime-fable");
+  await mkdir(join(runtime, "src"), { recursive: true });
+  await writeFile(join(runtime, "src/provider-quota.mjs"), "export async function collectClaudeQuota() { throw new Error('usage read failed'); }\n");
+  const fake = join(scratch, "fake-claude");
+  await writeFile(fake, "#!/bin/sh\necho ran\n", { mode: 0o755 });
+  const env = { PATH: process.env.PATH, BRIDGE_COLLABORATION_DIR: scratch, BRIDGE_RUNTIME_ROOT: runtime, BRIDGE_LLM_COLLAB_CLAUDE: fake };
+  const now = Date.now();
+  await writeFile(stateFile("claude"), JSON.stringify({
+    provider: "claude", status: "ready", remainingPercent: 80, source: "live", checkedAt: now - 5 * minute, disabled: false,
+    lastReading: { observedAt: now - 5 * minute, windows: [{ name: "week", remainingPercent: 80, resetsAt: now + 3 * 1440 * minute }],
+      modelWindows: { fable: [{ name: "week (fable)", remainingPercent: 1, resetsAt: now + 3 * 1440 * minute }] } },
+  }));
+  const blocked = spawnSync(process.execPath, [provider, "claude", "-p", "--model", "claude-fable-5-2", "--", "hi"], { env, encoding: "utf8" });
+  assert.equal(blocked.status, 1);
+  assert.match(blocked.stderr, /Quota handoff: claude \(fable: its own window and the general ones\) has 1% remaining/);
+  const opus = spawnSync(process.execPath, [provider, "claude", "-p", "--model", "claude-opus-5-5", "--", "hi"], { env, encoding: "utf8" });
+  assert.equal(opus.status, 0);
+  assert.equal(opus.stdout.trim(), "ran");
+});
+
 // `agy usage --json` as printed by agy 1.5.30 (2026-12-13), with the remaining fractions as parameters.
 const agyUsage = ({ geminiWeek = 0.7480188012123108, gemini5h = 1, thirdParty5h = 1, weekReset = "2026-12-14T01:35:47Z", fiveHourReset = "2026-12-14T00:29:04Z" } = {}) => ({
   conversation_id: "", status: "SUCCESS", response: "Gemini Models\tWeekly Limit Remaining\t75%\t…\n", duration_seconds: 0, num_turns: 0,

@@ -6,7 +6,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { priority, teamStatus, voteOutcome, exportHandoff, latestHandoff } from "./team.mjs";
+import { priority, teamStatus, voteOutcome, exportHandoff, latestHandoff, localWorkerStatus, quotaModelFamily } from "./team.mjs";
+import { applyLocalLane, checkLocalGpuPolicy, L1_FALLBACK_EFFORT, L1_FALLBACK_MODEL } from "./local.mjs";
 import { verificationArguments, verificationDescriptions, verificationFields, verificationNote } from "./verification.mjs";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
@@ -19,6 +20,13 @@ const workspace = realpathSync(process.env.BRIDGE_DEFAULT_WORKSPACE || process.e
 const fullControl = process.env.BRIDGE_FULL_CONTROL === "1";
 const codexYolo = fullControl || process.env.BRIDGE_CODEX_YOLO === "1";
 const participants = priority;
+// Providers a caller may select: the three coordinators plus the local worker (L1 executor; never a default).
+const selectable = [...priority, "local"];
+// Fable (claude-fable-5-2) as an equal L3 participant (user decision 2026-12-13): a standing authorization recorded in
+// llm-collab.json ("claudeFable": "standing") replaces the per-request opt-in of the Bridge's Fable gate. The gate
+// stays (Bridge's allowClaudeFable); llm-collab sets it for a collaboration only when its Claude route is a Fable
+// model. Without the setting the old behaviour holds (the caller passes allowClaudeFable itself).
+const fableStanding = process.env.BRIDGE_CLAUDE_FABLE_AUTHORIZATION === "standing";
 const forwarded = new Set([
   "start_collaboration", "get_collaboration", "list_collaborations",
   "continue_collaboration", "steer_collaboration", "cancel_collaboration", "record_decision",
@@ -30,6 +38,8 @@ const localFields = [
   "workCommands", "worktree", "handoffPath",
   "browser", "permissionProfile", "deliveryProfile",
 ];
+// llm-collab's own fields (never forwarded): the declared GPU need of a local-worker task, and the L1 fallback switch.
+const ownFields = ["gpu", "l1Fallback"];
 const command = process.env.NODE_BIN;
 const upstream = new Client({ name: "llm-collab", version: "1.0.0" });
 await upstream.connect(new StdioClientTransport({
@@ -104,13 +114,14 @@ const policy = [
   ...(fullControl
     ? ["Permissions (user decision): every provider has full control in review and work mode: no sandbox, no approval prompts, any shell command (git, python, tests, benchmarks). This overrides narrower permission, sandbox or allowed-command statements in the delegated contract. A review still changes the repository only when the task asks for it."]
     : codexYolo ? ["Delegated Codex turns run without a sandbox or approval prompts (user decision), in review and work mode alike; this overrides any sandbox statement in the Codex contract text."] : []),
-  "Roles: the Claude Code main window only orchestrates and is the only one that talks to the user. Antigravity leads design discussion and core implementation of hard technical problems (custom kernel fusion, operator scheduling, hard optimization). Codex has two tiers. The default executor tier (gpt-6.2-sol) only writes low-complexity code, runs the tests in the test manifest it is given, and collects raw results; it must not design experiments, choose which tests to run, skip tests, change thresholds, or interpret conclusions. The design tier (Codex Astra: gpt-6.3-astra at xhigh, selected per collaboration with models.codex and reasoningEffort.codex) takes full part in hard designs: it writes independent proposals, reviews the other proposals, may co-design test manifests, and votes. A Codex turn follows the design-tier rules only when its collaboration selected the design-tier model; otherwise the executor rules apply. For a hard design, Claude, Antigravity and Codex Astra first write independent proposals, then review each other's. Settle performance disagreements with benchmark data, not votes.",
+  "Roles (user decisions 2026-12-13): the Claude Code main window only orchestrates and is the only one that talks to the user. L1 chores (checklist-style mechanical edits, boilerplate, running a given test manifest, collecting raw output) go first to the local worker (provider local: a model on this machine's llama-swap, default the resident qwen4-35b-a3b, headless in a sandbox without network); when it cannot take a task they go to Claude Sonnet (claude-sonnet-5-5: provider claude with models.claude, or a native Claude Code subagent with model sonnet). Both are executors only: they run the test manifest they are given and collect raw results; they must not design experiments, choose which tests to run, skip tests, change thresholds, or draw conclusions, and the orchestrator verifies their output. GPU policy for the local worker: no-GPU tasks and small GPU jobs that fit beside the resident model are fine (it runs them with gpu-share MB -- COMMAND inside its sandbox; declare the need with the gpu field or a task line GPU: <N> MB); anything needing an exclusive gpu-lock share (benchmarks, speed tests, lsw-apply, deployment, restarts, llama-swap config or model swaps), a GPU share above the shared headroom, GPU work longer than its 60-minute limit, network or installs goes to Claude Sonnet. A work collaboration whose writer is local keeps Claude Sonnet on standby, which takes over the same checkout after a definite local failure. The local worker never votes. Hard technical problems (L3: custom kernel fusion, operator scheduling, hard optimization) have four equal participants: Claude (Opus), Antigravity, Codex Astra (gpt-6.3-astra at xhigh) and Fable (claude-fable-5-2 at high effort: provider claude with models.claude, under the user's standing authorization). Each writes an independent proposal, reviews the others' proposals and implementations (whoever writes, the others review), may co-design test manifests, and votes. A collaboration has one Claude slot: for a four-way roundtable give it Fable (models.claude claude-fable-5-2) and take part as Claude (Opus) through the native chair (chair { provider claude, allowSameProviderDelegation true }, record_native_chair_turn; a VOTE: line there counts as Claude's ballot, Fable's turns vote as fable). Antigravity, Codex Astra and Fable are used only for such hard technical work, never for chores. Settle performance disagreements with benchmark data, not votes.",
 ].join("\n");
 
 const instructions = [
   policy,
   "Use list_collaborations to locate existing work by task ID, get_collaboration for plan and evidence (including latestHandoff), and continue_collaboration for a follow-up on that same ID.",
-  "Use start_collaboration in review mode for a bounded discussion with Codex, Claude and Antigravity. Record the resulting plan and alternatives with record_decision.",
+  "Use start_collaboration in review mode for a bounded discussion with Codex, Claude and Antigravity (and Fable: agents claude with models.claude claude-fable-5-2). Record the resulting plan and alternatives with record_decision.",
+  "For an L1 chore, start a work collaboration with agents [\"local\"] (the local worker as writer; Claude Sonnet joins on standby automatically) and verify the result yourself; when the guard refuses it, use agents [\"claude\"] with models.claude claude-sonnet-5-5.",
   "For an authorized implementation, use work mode with the plan, acceptance checks and a stable resumeKey. Keep the other providers on the roster so a confirmed quota failure can transfer the task in place.",
   "start_collaboration accepts any existing directory as workspace (absolute, or relative to the default workspace); omit it for the registered workspace. The directory must be a Git repository; work mode without taskBranch writes in that checkout directly, and taskBranch makes a private clone under <workspace>/.bridge/writer-checkouts/.",
   "Use workspace_status (optionally with workspace) to find a checkout's Git state and the production directory.",
@@ -131,7 +142,19 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
     for (const key of verificationFields) {
       if (properties[key]) properties[key] = { ...properties[key], description: verificationDescriptions[key] };
     }
+    if (["start_collaboration", "continue_collaboration"].includes(tool.name)) {
+      properties.gpu = {
+        type: "object",
+        description: "Optional, for collaborations with the local worker (agents include local): the task's GPU need, { mb: <MB> | \"exclusive\", minutes: <M> } (0 MB = no GPU). The same can be a task line \"GPU: <N> MB[, <M> min]\" / \"GPU: exclusive\" / \"GPU: none\". Exclusive, more than the shared headroom beside the resident model, or more than 60 min is refused: use Claude Sonnet.",
+        properties: { mb: { anyOf: [{ type: "integer", minimum: 0 }, { type: "string", enum: ["exclusive"] }] }, minutes: { type: "number", exclusiveMinimum: 0 } },
+        additionalProperties: false,
+      };
+    }
     if (tool.name === "start_collaboration") {
+      properties.l1Fallback = {
+        type: "boolean",
+        description: `Work mode with the local worker as writer (an L1 executor lane): append Claude on standby with models.claude ${L1_FALLBACK_MODEL} and reasoningEffort.claude ${L1_FALLBACK_EFFORT} unless set, so a definite local failure hands it the same checkout. Default true; false keeps the lane local-only.`,
+      };
       properties.workspace = {
         type: "string",
         description: "Optional existing Git directory for this collaboration: absolute, or relative to the default workspace. Defaults to the registered collaboration workspace.",
@@ -201,11 +224,32 @@ async function reentering() {
   return reenteringCheck;
 }
 
+const isFable = value => quotaModelFamily(value) === "fable";
+function routesClaudeToFable(models, modelFallbacks) {
+  return isFable(models?.claude) || (Array.isArray(modelFallbacks?.claude) && modelFallbacks.claude.some(isFable));
+}
+
+// The local-worker GPU guard (src/local.mjs): headroom from a read-only gpu-lock status; unknown -> only exclusive
+// needs are refused here (the worker's gpu-share broker enforces the cap at run time).
+// (With models.local set to a non-resident model, that model's own reservation also counts against the headroom; it is
+// not known here, so the broker checks it at run time.)
+async function guardLocalTask({ text, verificationCommands, gpu }) {
+  const status = await localWorkerStatus();
+  const error = checkLocalGpuPolicy({
+    text, verificationCommands: verificationCommands ?? [], gpu,
+    headroomMb: Number.isFinite(status.headroomMb) ? status.headroomMb : null,
+  });
+  if (error) throw new Error(error);
+}
+
 async function localArguments(name, args) {
-  if (name === "start_collaboration" && args.agents?.some(agent => !participants.includes(agent))) {
-    throw new Error("Select Codex, Claude or Antigravity.");
+  if (name === "start_collaboration" && args.agents?.some(agent => !selectable.includes(agent))) {
+    throw new Error("Select Codex, Claude, Antigravity or the local worker (local).");
   }
-  const clean = Object.fromEntries(Object.entries(args).filter(([key]) => !localFields.includes(key) && !verificationFields.includes(key)));
+  if (["start_collaboration", "continue_collaboration"].includes(name) && args.gpu !== undefined && args.gpu !== null && typeof args.gpu !== "object") {
+    throw new Error('gpu must be an object: { "mb": <MB> | "exclusive", "minutes": <M> }.');
+  }
+  const clean = Object.fromEntries(Object.entries(args).filter(([key]) => !localFields.includes(key) && !verificationFields.includes(key) && !ownFields.includes(key)));
   const verificationSupplied = verificationFields.some(key => args[key] !== undefined && args[key] !== null);
   let verification = { forward: {}, commands: [] };
   if (name === "start_collaboration") {
@@ -219,6 +263,14 @@ async function localArguments(name, args) {
     }
     clean.workspace = workspaceFor(clean.workspace);
     clean.agents ??= participants;
+    if (clean.agents.includes("local")) {
+      await guardLocalTask({ text: args.task, verificationCommands: args.verificationCommands, gpu: args.gpu });
+      Object.assign(clean, applyLocalLane(clean, { l1Fallback: args.l1Fallback !== false }));
+    }
+    if (fableStanding && clean.agents.includes("claude") && clean.allowClaudeFable === undefined
+        && routesClaudeToFable(clean.models, clean.modelFallbacks)) {
+      clean.allowClaudeFable = true;
+    }
     // The upstream broker uses AGY_MODEL only for deny-rule checks and otherwise launches agy with its
     // own saved model, so pass it as the explicit Antigravity route unless the caller chose one.
     const agyModel = process.env.AGY_MODEL?.trim();
@@ -227,6 +279,7 @@ async function localArguments(name, args) {
     }
     if (clean.mode !== "work" && !clean.startAgent && clean.agents.length > 1) {
       const { quotas } = await teamStatus();
+      // the local worker never starts a review roundtable (quotas cover only the three coordinators)
       const eligible = quotas.filter(entry => clean.agents.includes(entry.provider));
       clean.startAgent = (eligible.find(entry => entry.status === "ready")
         ?? eligible.find(entry => entry.status === "unknown"))?.provider;
@@ -247,7 +300,18 @@ async function localArguments(name, args) {
   }
   if (name === "continue_collaboration") {
     delete clean.workProfile;
-    const current = fullControl || verificationSupplied ? await collaborationSummary(clean.collaborationId) : null;
+    const current = fullControl || verificationSupplied || fableStanding || args.gpu ? await collaborationSummary(clean.collaborationId) : null;
+    if (current?.agents?.includes("local")) {
+      await guardLocalTask({ text: args.message, verificationCommands: args.verificationCommands, gpu: args.gpu });
+    }
+    // Bridge resets Fable authorization on every continuation: re-grant it under the standing authorization when this
+    // phase (or the stored collaboration) routes Claude to Fable.
+    if (fableStanding && clean.allowClaudeFable === undefined) {
+      const stored = routesClaudeToFable(clean.models, clean.modelFallbacks) ? null : await collaborationModels(clean.collaborationId);
+      if (routesClaudeToFable(clean.models, clean.modelFallbacks) || routesClaudeToFable(stored?.models, stored?.modelFallbacks)) {
+        clean.allowClaudeFable = true;
+      }
+    }
     // Full control also covers work collaborations started earlier with the standard/exact profile:
     // their stored profiles drive the provider contract text, so upgrade them on every continuation.
     if (fullControl && current?.mode === "work") {
@@ -269,6 +333,11 @@ async function localArguments(name, args) {
 
 function localResult(result) {
   return { structuredContent: result, content: [{ type: "text", text: JSON.stringify(result) }] };
+}
+
+async function collaborationModels(id) {
+  const result = await upstream.callTool({ name: "get_collaboration", arguments: { collaborationId: id, detail: "full", includeTurns: 1 } });
+  return result.isError ? null : { models: result.structuredContent?.models, modelFallbacks: result.structuredContent?.modelFallbacks };
 }
 
 async function collaborationSummary(id) {
@@ -297,7 +366,7 @@ async function tally(args) {
   if (["queued", "running", "recovering", "cancelling", "indeterminate"].includes(view.status)) {
     throw new Error("Wait for the discussion round to stop before counting ballots.");
   }
-  const outcome = voteOutcome(view.turns, options);
+  const outcome = voteOutcome(view.turns, options, view.nativeChairTurns);
   if (outcome.winner === null) return localResult({ ...outcome, action: "needs_discussion" });
   if (view.decisions?.some(decision => decision.question === args.question?.trim() && decision.action === "resolved")) {
     throw new Error("A decision has already been recorded for this question.");

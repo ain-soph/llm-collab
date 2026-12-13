@@ -69,6 +69,10 @@ try {
     // codexYolo (default true) still lifts Codex's sandbox alone.
     BRIDGE_FULL_CONTROL: config.fullControl === false ? "0" : "1",
     BRIDGE_CODEX_YOLO: config.codexYolo === false ? "0" : "1",
+    // "claudeFable": "standing" records the user's standing authorization for Fable as an L3 participant: llm-collab
+    // then sets Bridge's allowClaudeFable for collaborations whose Claude route is a Fable model. Anything else (or
+    // absent) keeps Bridge's per-request opt-in.
+    BRIDGE_CLAUDE_FABLE_AUTHORIZATION: config.claudeFable === "standing" ? "standing" : "",
     BRIDGE_COLLABORATION_DIR: state,
     BRIDGE_CODEX_HOME: join(state, "codex"),
     BRIDGE_LLM_COLLAB_PRODUCTION: config.productionRoot == null ? "" : directoryFromConfig("productionRoot"),

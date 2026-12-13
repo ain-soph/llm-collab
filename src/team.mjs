@@ -167,29 +167,45 @@ export function parseResetText(text, observedAt = Date.now()) {
 // One reading's windows with the time each stops being current: the earlier of the reported reset
 // and observedAt + window length (a window cannot reset later than one window length after any
 // moment inside it), so an unparseable reset text still expires.
-export function readingFromObservation(observation, observedAt) {
-  const windows = [];
-  for (const [name, window] of Object.entries(observation?.windows ?? {})) {
-    if (!Number.isFinite(window?.remainingPercent)) continue;
-    const candidates = [];
-    if (Number.isFinite(window.resetsAt)) candidates.push(window.resetsAt < 1e12 ? window.resetsAt * 1000 : window.resetsAt);
-    else if (window.resetsText) {
-      const parsed = parseResetText(window.resetsText, observedAt);
-      if (parsed !== null) candidates.push(parsed);
-    }
-    if (Number.isFinite(window.windowMinutes) && window.windowMinutes > 0) candidates.push(observedAt + window.windowMinutes * 60_000);
-    windows.push({ name, remainingPercent: window.remainingPercent, resetsAt: candidates.length ? Math.min(...candidates) : null });
+function readingWindow(name, window, observedAt) {
+  if (!Number.isFinite(window?.remainingPercent)) return null;
+  const candidates = [];
+  if (Number.isFinite(window.resetsAt)) candidates.push(window.resetsAt < 1e12 ? window.resetsAt * 1000 : window.resetsAt);
+  else if (window.resetsText) {
+    const parsed = parseResetText(window.resetsText, observedAt);
+    if (parsed !== null) candidates.push(parsed);
   }
-  return windows.length ? { observedAt, windows } : null;
+  if (Number.isFinite(window.windowMinutes) && window.windowMinutes > 0) candidates.push(observedAt + window.windowMinutes * 60_000);
+  return { name, remainingPercent: window.remainingPercent, resetsAt: candidates.length ? Math.min(...candidates) : null };
+}
+
+// Per-model windows (Claude's "Current week (Fable)", as observation.modelWindows.fable) are kept apart: they gate
+// only that model's turns (quotaFor(provider, { model })), never the provider's other models (2026-12-13).
+export function readingFromObservation(observation, observedAt) {
+  const windows = Object.entries(observation?.windows ?? {}).map(([name, window]) => readingWindow(name, window, observedAt)).filter(Boolean);
+  if (!windows.length) return null;
+  const modelWindows = {};
+  for (const [model, window] of Object.entries(observation?.modelWindows ?? {})) {
+    const entry = readingWindow(`week (${model})`, window, observedAt);
+    if (entry) modelWindows[model.toLowerCase()] = [entry];
+  }
+  return Object.keys(modelWindows).length ? { observedAt, windows, modelWindows } : { observedAt, windows };
+}
+
+// The model family whose own windows gate a turn: "fable" for any Fable model id, else null.
+export function quotaModelFamily(model) {
+  return typeof model === "string" && /fable/i.test(model) ? "fable" : null;
 }
 
 function statusFrom(remainingPercent) {
   return remainingPercent === null ? "unknown" : remainingPercent <= handoffThreshold ? "handoff" : "ready";
 }
 
-// Quota from the last successful reading at time now: the windows that have not reset yet.
-export function quotaFromReading(reading, now) {
-  const current = (reading?.windows ?? []).filter(window => Number.isFinite(window.resetsAt) && window.resetsAt > now);
+// Quota from the last successful reading at time now: the windows that have not reset yet (with model, also that
+// model family's own windows).
+export function quotaFromReading(reading, now, model = null) {
+  const scoped = model ? (reading?.modelWindows?.[model] ?? []) : [];
+  const current = [...(reading?.windows ?? []), ...scoped].filter(window => Number.isFinite(window.resetsAt) && window.resetsAt > now);
   if (!current.length) return null;
   return {
     remainingPercent: Math.min(...current.map(window => window.remainingPercent)),
@@ -198,13 +214,16 @@ export function quotaFromReading(reading, now) {
   };
 }
 
-function evaluate(provider, record, now) {
+function evaluate(provider, record, now, model = null) {
   const base = { provider, checkedAt: record.checkedAt, disabled: Boolean(record.disabled), lastReading: record.lastReading ?? null };
+  if (model) base.model = model;
   if (record.error) base.error = record.error;
   if (record.source === "live") {
-    return { ...base, status: statusFrom(record.remainingPercent), remainingPercent: record.remainingPercent, source: "live", readingAt: record.lastReading?.observedAt ?? record.checkedAt };
+    const scoped = model ? quotaFromReading(record.lastReading, now, model) : null;
+    const remainingPercent = scoped ? scoped.remainingPercent : record.remainingPercent;
+    return { ...base, status: statusFrom(remainingPercent), remainingPercent, source: "live", readingAt: record.lastReading?.observedAt ?? record.checkedAt };
   }
-  const fallback = quotaFromReading(record.lastReading, now);
+  const fallback = quotaFromReading(record.lastReading, now, model);
   if (fallback) {
     return { ...base, status: statusFrom(fallback.remainingPercent), remainingPercent: fallback.remainingPercent, source: "last-reading", readingAt: fallback.readingAt, validUntil: fallback.validUntil };
   }
@@ -220,7 +239,8 @@ async function writeState(file, record) {
   await rename(tmp, file);
 }
 
-export async function quotaFor(provider, { collectors, now: nowMs } = {}) {
+// model: a model family with its own windows ("fable"): the result then counts those windows too.
+export async function quotaFor(provider, { collectors, now: nowMs, model = null } = {}) {
   const collector = (collectors ?? await externalQuotaCollectors())[provider];
   if (!collector) {
     try {
@@ -239,7 +259,7 @@ export async function quotaFor(provider, { collectors, now: nowMs } = {}) {
   if (previous && now - previous.checkedAt < maxAgeMs) {
     // A fresh record from before readings were kept (no source) was a live probe result.
     const cached = previous.source ? previous : { ...previous, source: Number.isFinite(previous.remainingPercent) ? "live" : "fallback" };
-    return evaluate(provider, cached, now);
+    return evaluate(provider, cached, now, model);
   }
 
   let disabled = Boolean(previous?.disabled);
@@ -259,18 +279,81 @@ export async function quotaFor(provider, { collectors, now: nowMs } = {}) {
   }
   const result = evaluate(provider, record, now);
   await writeState(file, { ...result, source: record.source === "live" ? "live" : result.source });
-  return result;
+  return model ? evaluate(provider, record, now, model) : result;
 }
 
 export async function teamStatus() {
   const quotas = await Promise.all(priority.map(provider => quotaFor(provider)));
+  // Fable (claude-fable-5-2, provider claude with models.claude) is gated by its own weekly window as well.
+  const claude = quotas.find(entry => entry.provider === "claude");
+  if (claude?.lastReading?.modelWindows?.fable) {
+    const fable = await quotaFor("claude", { model: "fable" });
+    claude.models = { fable: { status: fable.status, remainingPercent: fable.remainingPercent, source: fable.source } };
+  }
   return {
     thresholdPercent: handoffThreshold,
     coordinatorPriority: priority,
     coordinatorCandidate: (quotas.find(entry => entry.status === "ready") ?? quotas.find(entry => entry.status === "unknown"))?.provider ?? null,
     quotas,
-    note: "Unknown quota is not proof of eligibility. Confirm availability or let the bridge handle a verified provider failure. source last-reading means the latest probe failed and the most recent successful reading is used until its window resets.",
+    executors: [await localWorkerStatus()],
+    note: "Unknown quota is not proof of eligibility. Confirm availability or let the bridge handle a verified provider failure. source last-reading means the latest probe failed and the most recent successful reading is used until its window resets. executors: the local worker (provider local) has no external quota; it is unavailable while gpu-lock holds or queues an exclusive share or llama-swap is paused (use Claude Sonnet then).",
   };
+}
+
+// ---- the local worker (provider "local", llm-serving platform/agent-bridge/local-worker): an L1 executor on a model
+// this machine's llama-swap serves. No external quota; availability and the shared GPU headroom come from a
+// read-only `gpu-lock status` (about 0.1-1 s).
+export const executors = ["local"];
+export const localWorkerPaths = {
+  gpuLock: process.env.LOCAL_WORKER_GPU_LOCK || join(process.env.HOME || "", "llm-serving/bin/gpu-lock"),
+};
+
+export function parseGpuLockStatus(text) {
+  const lines = String(text ?? "").split("\n");
+  let pool = null;
+  let headroom = null;
+  const holders = {};
+  const queue = [];
+  const reasons = [];
+  let paused = false;
+  for (const line of lines) {
+    const total = line.match(/^(?:free \(\d+|reserved \d+) of (\d+) MB/);
+    if (total) pool = Number(total[1]);
+    const holder = line.match(/^ {2}([A-Za-z0-9_.]+): (\d+) MB/);
+    if (holder) holders[holder[1]] = Number(holder[2]);
+    if (line.startsWith("queue:")) {
+      for (const entry of line.slice(6).trim().split(/\s+/).filter(Boolean)) {
+        const ticket = entry.match(/^([^=]+)=(\d+)MB/);
+        if (ticket) queue.push({ name: ticket[1], mb: Number(ticket[2]) });
+      }
+    }
+    const resident = line.match(/^resident: .* at most (\d+) MB/);
+    if (resident) headroom = Number(resident[1]);
+    if (/^llama-swap: (paused for the holders|PAUSED)/.test(line)) paused = true;
+  }
+  if (pool === null) return { readable: false, available: false, reasons: ["gpu-lock status was not readable"], pool: null, headroom: null };
+  for (const [name, mb] of Object.entries(holders)) if (mb >= pool) reasons.push(`exclusive gpu-lock share held by ${name}`);
+  for (const ticket of queue) if (ticket.mb >= pool) reasons.push(`exclusive gpu-lock request queued by ${ticket.name}`);
+  if (paused) reasons.push("llama-swap is paused");
+  return { readable: true, available: reasons.length === 0, reasons, pool, headroom: headroom ?? pool };
+}
+
+export function localWorkerStatus({ command = localWorkerPaths.gpuLock, timeoutMs = 10_000 } = {}) {
+  return new Promise(resolve => {
+    const base = { provider: "local", quota: "local (no external quota)", remainingPercent: null, source: "gpu-lock status" };
+    let child;
+    try { child = spawn(command, ["status"], { stdio: ["ignore", "pipe", "ignore"] }); }
+    catch (error) { resolve({ ...base, status: "unavailable", reasons: [`gpu-lock not runnable: ${error.message}`] }); return; }
+    let stdout = "";
+    const timer = setTimeout(() => child.kill("SIGTERM"), timeoutMs);
+    child.stdout.on("data", chunk => { stdout += chunk; });
+    child.on("error", error => { clearTimeout(timer); resolve({ ...base, status: "unavailable", reasons: [`gpu-lock not runnable: ${error.message}`] }); });
+    child.on("close", () => {
+      clearTimeout(timer);
+      const parsed = parseGpuLockStatus(stdout);
+      resolve({ ...base, status: parsed.available ? "ready" : "unavailable", reasons: parsed.reasons, poolMb: parsed.pool, headroomMb: parsed.headroom });
+    });
+  });
 }
 
 export async function rememberAntigravitySuccess() {
@@ -280,16 +363,26 @@ export async function rememberAntigravitySuccess() {
   await rename(temporary, file);
 }
 
-export function voteOutcome(turns, options) {
+// nativeChairTurns: receipts from record_native_chair_turn (their summary may end with a VOTE: line). One Bridge
+// collaboration has one Claude slot, so in an L3 roundtable with Fable the slot runs Fable (models.claude) and Claude
+// (Opus) takes part as the native chair: its receipt ballot counts as "claude", after the delegated turns.
+export function voteOutcome(turns, options, nativeChairTurns = []) {
   const ballots = new Map();
-  for (const turn of turns ?? []) {
+  const chairBallots = (nativeChairTurns ?? [])
+    .filter(receipt => priority.includes(receipt?.provider) && typeof receipt.summary === "string")
+    .map(receipt => ({ agent: receipt.provider, message: receipt.summary, number: null, native: true }));
+  for (const turn of [...(turns ?? []), ...chairBallots]) {
+    // The local worker never votes. Fable (provider claude with a Fable model) is an equal L3 voter of its own
+    // (user decision 2026-12-13), so its ballot does not replace a Claude (Opus) ballot.
     if (!priority.includes(turn.agent) || typeof turn.message !== "string") continue;
     const line = turn.message.split("\n").findLast(value => value.startsWith("VOTE:"));
     if (!line) continue;
+    const routing = turn.metadata?.modelRouting;
+    const voter = !turn.native && turn.agent === "claude" && quotaModelFamily(routing?.model ?? routing?.requestedModel ?? turn.model) === "fable" ? "fable" : turn.agent;
     try {
       const ballot = JSON.parse(line.slice(5));
       if (Object.hasOwn(options, ballot.choice) && typeof ballot.reason === "string" && ballot.reason.trim()) {
-        ballots.set(turn.agent, { voter: turn.agent, choice: ballot.choice, reason: ballot.reason.slice(0, 3000), turn: turn.number });
+        ballots.set(voter, { voter, choice: ballot.choice, reason: ballot.reason.slice(0, 3000), turn: turn.number, ...(turn.native ? { source: "native-chair" } : {}) });
       }
     } catch {}
   }

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { providerPaths, quotaFor, rememberAntigravitySuccess } from "./team.mjs";
+import { providerPaths, quotaFor, quotaModelFamily, rememberAntigravitySuccess } from "./team.mjs";
 
 const [provider, ...args] = process.argv.slice(2);
 const command = providerPaths[provider];
@@ -8,21 +8,34 @@ if (!command) throw new Error("Unknown bridge provider.");
 const isTurn = provider === "codex"
   ? args[0] === "app-server" && args.includes("--stdio") && !args.includes("--help")
   : (args.includes("-p") || args.includes("--print")) && !args.includes("--help");
+// A Claude turn on a model with its own usage window (Fable: "Current week (Fable)") is gated by that window as well
+// as the general ones, so an exhausted Fable week stops Fable turns without stopping Opus or Sonnet turns.
+function claudeModelArgument(argv) {
+  const split = argv.indexOf("--");
+  const flags = split < 0 ? argv : argv.slice(0, split);
+  for (let index = 0; index < flags.length; index += 1) {
+    if (flags[index] === "--model") return flags[index + 1] ?? null;
+    if (flags[index].startsWith("--model=")) return flags[index].slice(8);
+  }
+  return null;
+}
+const turnModel = provider === "claude" ? quotaModelFamily(claudeModelArgument(args)) : null;
 if (isTurn) {
-  const quota = await quotaFor(provider);
+  const quota = await quotaFor(provider, turnModel ? { model: turnModel } : {});
   const iso = ms => new Date(ms).toISOString();
   const lastReading = quota.source === "last-reading"
     ? ` (latest probe failed: ${quota.error || "unknown error"}; using the last successful reading from ${iso(quota.readingAt)}, current until ${iso(quota.validUntil)})`
     : "";
   const log = text => new Promise(resolve => process.stderr.write(`${text}\n`, resolve));
+  const who = turnModel ? `${provider} (${turnModel}: its own window and the general ones)` : provider;
   if (quota.status === "handoff") {
-    await log(`Quota handoff: ${provider} has ${quota.remainingPercent}% remaining${lastReading}. Do not start another turn.`);
+    await log(`Quota handoff: ${who} has ${quota.remainingPercent}% remaining${lastReading}. Do not start another turn.`);
     process.exit(1);
   }
   if (quota.status === "unknown") {
-    await log(`Quota unknown: ${provider} (${quota.unknownReason || quota.error || "no reading"}). Starting the turn; unknown quota is not proof of eligibility.`);
+    await log(`Quota unknown: ${who} (${quota.unknownReason || quota.error || "no reading"}). Starting the turn; unknown quota is not proof of eligibility.`);
   } else if (lastReading) {
-    await log(`Quota ${quota.status}: ${provider} has ${quota.remainingPercent}% remaining${lastReading}.`);
+    await log(`Quota ${quota.status}: ${who} has ${quota.remainingPercent}% remaining${lastReading}.`);
   }
 }
 // User decision (2026-11-21): every delegated turn (Claude, Codex, Antigravity; review and work) runs with
