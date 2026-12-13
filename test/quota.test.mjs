@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const scratch = await mkdtemp(join(tmpdir(), "llm-collab-quota-"));
 process.env.BRIDGE_COLLABORATION_DIR = scratch;
-const { parseResetText, quotaFor, readingFromObservation } = await import("../src/team.mjs");
+const { collectAntigravityQuota, parseAntigravityUsage, parseResetText, quotaFor, readingFromObservation } = await import("../src/team.mjs");
 
 test.after(async () => {
   await rm(scratch, { recursive: true, force: true });
@@ -143,4 +143,92 @@ test("the provider wrapper blocks a turn on a last reading at 2% and logs unknow
   assert.equal(unknown.status, 0);
   assert.equal(unknown.stdout.trim(), "ran");
   assert.match(unknown.stderr, /Quota unknown: claude \(no quota reading has ever succeeded\)\. Starting the turn/);
+});
+
+// `agy usage --json` as printed by agy 1.5.30 (2026-12-13), with the remaining fractions as parameters.
+const agyUsage = ({ geminiWeek = 0.7480188012123108, gemini5h = 1, thirdParty5h = 1, weekReset = "2026-12-14T01:35:47Z", fiveHourReset = "2026-12-14T00:29:04Z" } = {}) => ({
+  conversation_id: "", status: "SUCCESS", response: "Gemini Models\tWeekly Limit Remaining\t75%\t…\n", duration_seconds: 0, num_turns: 0,
+  usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 },
+  command: { name: "usage", data: { description: "Within each group, models share a weekly limit and a 5-hour limit.", groups: [
+    { name: "Gemini Models", description: "Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen, Orchestrator (Neon)", buckets: [
+      { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: geminiWeek, reset_time: weekReset },
+      { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: gemini5h, reset_time: fiveHourReset },
+    ] },
+    { name: "Claude and GPT models", description: "Models within this group: Claude Opus 5.5", buckets: [
+      { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 1 },
+      { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: thirdParty5h },
+    ] },
+  ] } },
+});
+
+test("agy usage: only the Gemini group's windows count, with reset times and window lengths", () => {
+  const parsed = parseAntigravityUsage(agyUsage({ thirdParty5h: 0 }));
+  assert.deepEqual(parsed.windows, {
+    "gemini-weekly": { remainingPercent: 74.8, windowMinutes: 10_080, resetsAt: Date.parse("2026-12-14T01:35:47Z"), resetsText: null },
+    "gemini-5h": { remainingPercent: 100, windowMinutes: 300, resetsAt: Date.parse("2026-12-14T00:29:04Z"), resetsText: null },
+  });
+  // An untouched bucket has no reset_time: the window length bounds the reading.
+  const observed = Date.parse("2026-12-13T19:30:00Z");
+  const reading = readingFromObservation(parseAntigravityUsage(agyUsage({ fiveHourReset: null })), observed);
+  assert.deepEqual(reading.windows.find(window => window.name === "gemini-5h"), { name: "gemini-5h", remainingPercent: 100, resetsAt: observed + 300 * minute });
+  assert.throws(() => parseAntigravityUsage({ ...agyUsage(), status: "ERROR" }), /status ERROR/);
+  assert.throws(() => parseAntigravityUsage({ ...agyUsage(), command: { data: { groups: [] } } }), /no Gemini model group/);
+  // Anything that looks like a model turn disables probing for good.
+  for (const unsafe of [{ ...agyUsage(), num_turns: 1 }, { ...agyUsage(), conversation_id: "c1" }]) {
+    assert.throws(() => parseAntigravityUsage(unsafe), error => error.permanent === true && /zero-turn/.test(error.message));
+  }
+});
+
+test("antigravity: an exhausted Gemini window blocks until its reset, also when the next probe fails", async () => {
+  await rm(stateFile("antigravity"), { force: true });
+  const now = Date.parse("2026-12-07T04:36:00Z");
+  const exhausted = () => parseAntigravityUsage(agyUsage({ gemini5h: 0, fiveHourReset: "2026-12-07T06:42:18Z", weekReset: "2026-12-10T00:00:00Z" }));
+  const live = await quotaFor("antigravity", { collectors: { antigravity: exhausted }, ...at(now) });
+  assert.equal(live.status, "handoff");
+  assert.equal(live.source, "live");
+  assert.equal(live.remainingPercent, 0);
+  const fallback = await quotaFor("antigravity", { collectors: { antigravity: failing }, ...at(now + 2 * minute) });
+  assert.equal(fallback.status, "handoff");
+  assert.equal(fallback.source, "last-reading");
+  assert.equal(fallback.validUntil, Date.parse("2026-12-07T06:42:18Z"));
+  // After the 5-hour reset only the weekly window (74.8%) is still current.
+  const afterReset = await quotaFor("antigravity", { collectors: { antigravity: failing }, ...at(Date.parse("2026-12-07T06:43:00Z")) });
+  assert.equal(afterReset.status, "ready");
+  assert.equal(afterReset.remainingPercent, 74.8);
+});
+
+test("collectAntigravityQuota runs `agy usage --json` and reports failures", async () => {
+  const fakeAgy = join(scratch, "fake-agy");
+  const payload = join(scratch, "agy-usage.json");
+  await writeFile(payload, "warning: something\n" + JSON.stringify(agyUsage({ gemini5h: 0.5 })) + "\n");
+  await writeFile(fakeAgy, `#!/bin/sh\n[ "$1 $2" = "usage --json" ] || exit 7\ncat "${payload}"\n`, { mode: 0o755 });
+  const observation = await collectAntigravityQuota({ command: fakeAgy });
+  assert.equal(observation.windows["gemini-5h"].remainingPercent, 50);
+  const broken = join(scratch, "broken-agy");
+  await writeFile(broken, "#!/bin/sh\necho 'not logged in' >&2\nexit 3\n", { mode: 0o755 });
+  await assert.rejects(collectAntigravityQuota({ command: broken }), /usage exited 3: not logged in/);
+  const slow = join(scratch, "slow-agy");
+  await writeFile(slow, "#!/bin/sh\nexec sleep 5\n", { mode: 0o755 });
+  await assert.rejects(collectAntigravityQuota({ command: slow, timeoutMs: 200 }), /usage timed out/);
+});
+
+test("the provider wrapper blocks an Antigravity turn at 2% and starts it otherwise", async () => {
+  const provider = fileURLToPath(new URL("../src/provider.mjs", import.meta.url));
+  const state = join(scratch, "agy-wrapper-state");
+  await mkdir(state, { recursive: true });
+  const payload = join(scratch, "agy-wrapper-usage.json");
+  const fakeAgy = join(scratch, "fake-agy-wrapper");
+  await writeFile(fakeAgy, `#!/bin/sh\nif [ "$1" = usage ]; then cat "${payload}"; else echo ran; fi\n`, { mode: 0o755 });
+  const env = { PATH: process.env.PATH, BRIDGE_COLLABORATION_DIR: state, BRIDGE_LLM_COLLAB_AGY: fakeAgy };
+  await writeFile(payload, JSON.stringify(agyUsage({ gemini5h: 0.02, fiveHourReset: new Date(Date.now() + 60 * minute).toISOString() })));
+  const blocked = spawnSync(process.execPath, [provider, "antigravity", "--print", "hi"], { env, encoding: "utf8" });
+  assert.equal(blocked.status, 1);
+  assert.equal(blocked.stdout, "");
+  assert.match(blocked.stderr, /Quota handoff: antigravity has 2% remaining\. Do not start another turn\./);
+  await rm(join(state, "quota-antigravity.json"), { force: true });
+  await writeFile(payload, JSON.stringify(agyUsage({ gemini5h: 0.6 })));
+  const started = spawnSync(process.execPath, [provider, "antigravity", "--print", "hi"], { env, encoding: "utf8" });
+  assert.equal(started.status, 0);
+  assert.equal(started.stdout.trim(), "ran");
+  assert.equal(JSON.parse(await readFile(join(state, "quota-antigravity.json"), "utf8")).source, "live");
 });

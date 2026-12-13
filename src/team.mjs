@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -6,13 +7,93 @@ import { pathToFileURL } from "node:url";
 let collectorsPromise;
 function externalQuotaCollectors() {
   if (!collectorsPromise) {
-    collectorsPromise = process.env.BRIDGE_RUNTIME_ROOT
+    collectorsPromise = (process.env.BRIDGE_RUNTIME_ROOT
       ? import(pathToFileURL(join(process.env.BRIDGE_RUNTIME_ROOT, "src/provider-quota.mjs")).href)
         .then(module => ({ claude: module.collectClaudeQuota, codex: module.collectCodexQuota }))
         .catch(() => ({}))
-      : Promise.resolve({});
+      : Promise.resolve({}))
+      .then(external => ({ ...external, antigravity: collectAntigravityQuota }));
   }
   return collectorsPromise;
+}
+
+// Antigravity quota (2026-12-13): `agy usage --json` prints the account's quota without starting a
+// model turn (num_turns 0, conversation_id empty, about 1-2 s). Models are grouped; each group shares
+// a weekly and a 5-hour limit, and each bucket has remaining_fraction and reset_time (ISO; absent
+// while the bucket is untouched, which the window length then bounds). Bridge's Antigravity turns
+// run Gemini models (AGY_MODEL is an orchestrator over Gemini 4 Neon + Hydrogen), so only groups
+// whose name mentions Gemini count; the separate "Claude and GPT models" group does not gate them.
+const antigravityWindowMinutes = { weekly: 10_080, "5h": 300 };
+
+function windowMinutesFor(window) {
+  if (Object.hasOwn(antigravityWindowMinutes, window)) return antigravityWindowMinutes[window];
+  const match = String(window ?? "").match(/^(\d+)\s*([hd])$/i);
+  if (!match) return null;
+  return Number(match[1]) * (match[2].toLowerCase() === "h" ? 60 : 1440);
+}
+
+export function parseAntigravityUsage(result) {
+  if (!result || typeof result !== "object") throw new Error("agy usage returned no JSON object");
+  if (result.num_turns !== 0 || (result.conversation_id ?? "") !== "") {
+    const error = new Error("agy usage did not return a zero-turn result; automatic quota probing was disabled");
+    error.permanent = true;
+    throw error;
+  }
+  if (result.status !== "SUCCESS") throw new Error(`agy usage status ${String(result.status).slice(0, 80)}`);
+  const groups = (result.command?.data?.groups ?? []).filter(group => /gemini/i.test(String(group?.name ?? "")));
+  if (!groups.length) throw new Error("agy usage reported no Gemini model group");
+  const windows = {};
+  for (const group of groups) {
+    for (const bucket of group.buckets ?? []) {
+      const fraction = Number(bucket?.remaining_fraction);
+      if (bucket?.remaining_fraction === null || bucket?.remaining_fraction === undefined || !Number.isFinite(fraction)) continue;
+      const resetsAt = Date.parse(bucket.reset_time ?? "");
+      const name = String(bucket.id || `${group.name}:${bucket.window ?? bucket.name ?? "window"}`);
+      windows[name] = {
+        remainingPercent: Math.round(Math.min(1, Math.max(0, fraction)) * 1000) / 10,
+        windowMinutes: windowMinutesFor(bucket.window),
+        resetsAt: Number.isFinite(resetsAt) ? resetsAt : null,
+        resetsText: null,
+      };
+    }
+  }
+  return { provider: "antigravity", source: "agy_usage_command", windows };
+}
+
+export function collectAntigravityQuota({ command = providerPaths.antigravity, timeoutMs = 5000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, ["usage", "--json"], { env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const timer = setTimeout(() => finish(new Error(`${command} usage timed out`)), timeoutMs);
+    child.on("error", error => finish(error));
+    child.stdout.on("data", chunk => {
+      stdout += chunk;
+      if (stdout.length > 1_048_576) finish(new Error(`${command} usage response was too large`));
+    });
+    child.stderr.on("data", chunk => { stderr += chunk; });
+    child.on("close", code => {
+      if (settled) return;
+      const detail = String(stderr || stdout).trim().replace(/\s+/g, " ").slice(0, 200);
+      if (code !== 0) return finish(new Error(`${command} usage exited ${code}${detail ? `: ${detail}` : ""}`));
+      let result;
+      // One JSON object; take the last line that parses in case anything is printed before it.
+      for (const line of [stdout.trim(), ...stdout.trim().split("\n").reverse()]) {
+        try { result = JSON.parse(line); break; } catch {}
+      }
+      if (result === undefined) return finish(new Error(`${command} usage printed no JSON${detail ? `: ${detail}` : ""}`));
+      try { finish(null, parseAntigravityUsage(result)); } catch (error) { finish(error); }
+    });
+  });
 }
 
 export const priority = ["claude", "antigravity", "codex"];
