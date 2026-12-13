@@ -51,7 +51,8 @@ export function gpuCommandFindings(text) {
       findings.push({ kind: "share", mb: Number(next), what: `a gpu-lock share of ${next} MB` });
     }
   }
-  for (const match of source.matchAll(/\bgpu-share\s+(\S+)/g)) {
+  // only a command form (`gpu-share <MB|all> -- ...`), not prose such as "gpu-share ok"
+  for (const match of source.matchAll(/\bgpu-share\s+(\S+)\s+--(?=\s|$)/g)) {
     if (/^\d+$/.test(match[1])) findings.push({ kind: "share", mb: Number(match[1]), what: `gpu-share ${match[1]} MB` });
     else findings.push({ kind: "exclusive", what: `gpu-share ${match[1]} (exclusive)` });
   }

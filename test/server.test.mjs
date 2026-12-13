@@ -197,6 +197,7 @@ test("local worker GPU guard: small declared shares pass, exclusive / oversized 
     { task: "Run the eval.", gpu: { mb: 29000 } },
     { task: "No GPU here.\nGPU: none" },
     { task: "Run `gpu-share 4000 -- python3 eval.py` and save the output." },
+    { task: 'Create probe.py with print("gpu-share ok"), then run gpu-share 1000 -- python3 probe.py\nGPU: 1000 MB, 1 min' },
     { task: "Lint it.", verificationCommands: ["gpu-lock status"] },
   ];
   for (const extra of allowed) {
@@ -212,6 +213,8 @@ test("local worker GPU guard: small declared shares pass, exclusive / oversized 
     [{ task: "Run ~/llm-serving/bin/gpu-lock acquire bench all, then the benchmark." }, /exclusive gpu-lock share/],
     [{ task: "Run gpu-lock run bench --lease-min 30 -- python3 bench.py" }, /exclusive gpu-lock share/],
     [{ task: "Apply the config with lsw-apply qwen." }, /lsw-apply/],
+    [{ task: "Run gpu-share all -- python3 bench.py" }, /gpu-share all \(exclusive\)/],
+    [{ task: "Run gpu-share 35000 -- python3 big.py" }, /gpu-share 35000 MB, above the local worker's cap/],
     [{ task: "Unload it: curl -X POST $U/api/models/unload/qwen4-35b-a3b" }, /llama-swap pause\/resume\/unload/],
     [{ task: "Run the eval.", verificationCommands: ["gpu-lock run ev 40000 -- python3 ev.py"] }, /verification command `gpu-lock run ev 40000/],
   ];
