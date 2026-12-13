@@ -130,7 +130,7 @@ test("continue forwards verification fields for a work collaboration only", asyn
   assert.equal(reviewPlain.forwarded.permissionProfile, undefined);
 });
 
-test("the role policy: L1 local worker then Claude Sonnet, four equal L3 participants (user decisions 2026-12-13)", () => {
+test("the role policy: L1 local worker then Claude Sonnet, three equal L3 participants (user decisions 2026-12-13)", () => {
   const instructions = client.getInstructions();
   assert.match(instructions, /L1 chores \([^)]*\) go first to the local worker \(provider local/);
   assert.match(instructions, /when it cannot take a task they go to Claude Sonnet \(claude-sonnet-5-5/);
@@ -138,13 +138,15 @@ test("the role policy: L1 local worker then Claude Sonnet, four equal L3 partici
   assert.match(instructions, /must not design experiments, choose which tests to run, skip tests, change thresholds, or draw conclusions, and the orchestrator verifies their output/);
   assert.match(instructions, /small GPU jobs that fit beside the resident model are fine \(it runs them with gpu-share MB -- COMMAND/);
   assert.match(instructions, /anything needing an exclusive gpu-lock share \(benchmarks, speed tests, lsw-apply, deployment, restarts, llama-swap config or model swaps\), a GPU share above the shared headroom, GPU work longer than its 60-minute limit, network or installs goes to Claude Sonnet/);
-  assert.match(instructions, /four equal participants: Claude \(Opus\), Antigravity, Codex Astra \(gpt-6\.3-astra at xhigh\) and Fable \(claude-fable-5-2 at high effort/);
+  assert.match(instructions, /three equal participants from three model families: Fable \(claude-fable-5-2 at high effort: provider claude with models\.claude, under the user's standing authorization\), Antigravity and Codex Astra \(gpt-6\.3-astra at xhigh\)/);
+  assert.match(instructions, /Claude \(Opus\) does not propose or vote in L3: it orchestrates/);
+  assert.match(instructions, /only while Fable's weekly window is exhausted does an Opus subagent take that seat/);
+  assert.match(instructions, /Native chair receipts are not ballots\./);
   assert.match(instructions, /writes an independent proposal, reviews the others' proposals and implementations/);
   assert.match(instructions, /Antigravity, Codex Astra and Fable are used only for such hard technical work, never for chores/);
   assert.match(instructions, /Settle performance disagreements with benchmark data, not votes\./);
   assert.match(instructions, /The local worker never votes\./);
-  assert.match(instructions, /give it Fable \(models\.claude claude-fable-5-2\) and take part as Claude \(Opus\) through the native chair/);
-  for (const gone of [/gpt-6\.2-sol/, /Codex Sol/, /executor tier/, /two tiers/, /advisor/i, /Fable[^.]*(review(er)? only|gate)/]) {
+  for (const gone of [/gpt-6\.2-sol/, /Codex Sol/, /executor tier/, /two tiers/, /advisor/i, /Fable[^.]*(review(er)? only|gate)/, /four equal/, /counts as Claude's ballot/]) {
     assert.doesNotMatch(instructions, gone);
   }
 });
@@ -152,8 +154,15 @@ test("the role policy: L1 local worker then Claude Sonnet, four equal L3 partici
 test("delegated tasks carry the same role policy", async () => {
   const { forwarded } = await call("start_collaboration", { task: "Design it.", mode: "review", agents: ["codex"] });
   assert.match(forwarded.task, /^Design it\./);
-  assert.match(forwarded.task, /four equal participants/);
+  assert.match(forwarded.task, /three equal participants/);
   assert.doesNotMatch(forwarded.task, /Codex has two tiers/);
+});
+
+test("the shared policy exempts the local worker from the Permissions, GPU and Waiting lines", async () => {
+  const { forwarded } = await call("start_collaboration", { task: "Rename foo.", mode: "work", agents: ["local"] });
+  assert.match(forwarded.task, /^Permissions \(user decision\): every provider except the local worker has full control/m);
+  assert.match(forwarded.task, /^GPU: all GPU work .*\(Not for the local worker: see the local worker line\.\)$/m);
+  assert.match(forwarded.task, /^Local worker \(provider local\): the GPU, Waiting and Permissions lines above do not apply to it\. It always runs in its kernel sandbox under its own contract, which takes precedence for it: .*never gpu-lock, llama-swap, model loading, timing or benchmarks/m);
 });
 
 test("local worker: a work lane gets Claude Sonnet on standby; review keeps the roster", async () => {
@@ -167,10 +176,10 @@ test("local worker: a work lane gets Claude Sonnet on standby; review keeps the 
   assert.equal("gpu" in lane.forwarded || "l1Fallback" in lane.forwarded, false);
 
   const kept = await call("start_collaboration", {
-    task: "Do it.", mode: "work", agents: ["local", "claude"], models: { claude: "claude-opus-5-5", local: "qwen4-35b-a3b-uncensored" },
+    task: "Do it.", mode: "work", agents: ["local", "claude"], models: { claude: "claude-opus-5-5", local: "qwen4-35b-a3b" },
     reasoningEffort: { claude: "high" },
   });
-  assert.deepEqual(kept.forwarded.models, { claude: "claude-opus-5-5", local: "qwen4-35b-a3b-uncensored" });
+  assert.deepEqual(kept.forwarded.models, { claude: "claude-opus-5-5", local: "qwen4-35b-a3b" });
   assert.deepEqual(kept.forwarded.reasoningEffort, { claude: "high" });
 
   const strict = await call("start_collaboration", { task: "Do it.", mode: "work", agents: ["local"], l1Fallback: false });
@@ -199,6 +208,12 @@ test("local worker GPU guard: small declared shares pass, exclusive / oversized 
     { task: "Run `gpu-share 4000 -- python3 eval.py` and save the output." },
     { task: 'Create probe.py with print("gpu-share ok"), then run gpu-share 1000 -- python3 probe.py\nGPU: 1000 MB, 1 min' },
     { task: "Lint it.", verificationCommands: ["gpu-lock status"] },
+    // mentions are not commands (only command forms are refused)
+    { task: "Fix the typo in docs/lsw-apply.md and in the lsw-apply log message; grep lsw-apply README.md for others." },
+    { task: 'Make print("lsw-apply done") say "applied".' },
+    { task: "Document the /upstream/<id> endpoint and /api/models/unload in docs/api.md." },
+    { task: "After the llama-swap restart the log rotates; add a test for that parser." },
+    { task: "Do it.", models: { local: "qwen4-35b-a3b" } },
   ];
   for (const extra of allowed) {
     const { result, calls } = await call("start_collaboration", { mode: "work", agents: ["local"], ...extra });
@@ -217,6 +232,14 @@ test("local worker GPU guard: small declared shares pass, exclusive / oversized 
     [{ task: "Run gpu-share 35000 -- python3 big.py" }, /gpu-share 35000 MB, above the local worker's cap/],
     [{ task: "Unload it: curl -X POST $U/api/models/unload/qwen4-35b-a3b" }, /llama-swap pause\/resume\/unload/],
     [{ task: "Run the eval.", verificationCommands: ["gpu-lock run ev 40000 -- python3 ev.py"] }, /verification command `gpu-lock run ev 40000/],
+    [{ task: "Then run lsw-apply." }, /lsw-apply/],
+    [{ task: "cd ~/llm-serving && bin/lsw-apply --force" }, /lsw-apply/],
+    [{ task: "Warm it: curl -s http://127.0.0.1:8080/upstream/hy4-flash/health" }, /loading a llama-swap model/],
+    [{ task: "Restart llama-swap, then rerun." }, /restarting llama-swap/],
+    [{ task: "brew services restart llama-swap" }, /restarting llama-swap/],
+    // a non-resident worker model: its whole capacities.gpu as a --via-swap share, beyond the headroom
+    [{ task: "Do it.", models: { local: "hy4-flash" } }, /models\.local "hy4-flash" is not resident in llama-swap \(resident: qwen4-35b-a3b\)/],
+    [{ task: "Do it.", models: { local: "qwen4-35b-a3b-uncensored" } }, /whole llama-swap reservation/],
   ];
   for (const [extra, pattern] of refused) {
     const { result, calls } = await call("start_collaboration", { mode: "work", agents: ["local"], ...extra });
@@ -234,6 +257,9 @@ test("local worker GPU guard: small declared shares pass, exclusive / oversized 
   assert.match(next.result.content[0].text, /lsw-apply/);
   const fine = await call("continue_collaboration", { collaborationId: "bridge-local", message: "Fix the lint errors." });
   assert.ok(!fine.result.isError);
+  const swap = await call("continue_collaboration", { collaborationId: "bridge-local", message: "Again.", models: { local: "hy4-flash" } });
+  assert.equal(swap.result.isError, true);
+  assert.match(swap.result.content[0].text, /not resident in llama-swap/);
 });
 
 test("Fable under the standing authorization: allowClaudeFable only when Claude is routed to Fable, also on continuation", async () => {

@@ -312,6 +312,7 @@ export function parseGpuLockStatus(text) {
   const lines = String(text ?? "").split("\n");
   let pool = null;
   let headroom = null;
+  let residentModels = null;
   const holders = {};
   const queue = [];
   const reasons = [];
@@ -329,13 +330,16 @@ export function parseGpuLockStatus(text) {
     }
     const resident = line.match(/^resident: .* at most (\d+) MB/);
     if (resident) headroom = Number(resident[1]);
+    // "resident: <id>[,<id>...] <MB> MB; ..." (gpu-lock status)
+    const names = line.match(/^resident: (\S+) \d+ MB/);
+    if (names) residentModels = names[1].split(",").filter(Boolean);
     if (/^llama-swap: (paused for the holders|PAUSED)/.test(line)) paused = true;
   }
-  if (pool === null) return { readable: false, available: false, reasons: ["gpu-lock status was not readable"], pool: null, headroom: null };
+  if (pool === null) return { readable: false, available: false, reasons: ["gpu-lock status was not readable"], pool: null, headroom: null, residentModels: null };
   for (const [name, mb] of Object.entries(holders)) if (mb >= pool) reasons.push(`exclusive gpu-lock share held by ${name}`);
   for (const ticket of queue) if (ticket.mb >= pool) reasons.push(`exclusive gpu-lock request queued by ${ticket.name}`);
   if (paused) reasons.push("llama-swap is paused");
-  return { readable: true, available: reasons.length === 0, reasons, pool, headroom: headroom ?? pool };
+  return { readable: true, available: reasons.length === 0, reasons, pool, headroom: headroom ?? pool, residentModels };
 }
 
 export function localWorkerStatus({ command = localWorkerPaths.gpuLock, timeoutMs = 10_000 } = {}) {
@@ -351,7 +355,7 @@ export function localWorkerStatus({ command = localWorkerPaths.gpuLock, timeoutM
     child.on("close", () => {
       clearTimeout(timer);
       const parsed = parseGpuLockStatus(stdout);
-      resolve({ ...base, status: parsed.available ? "ready" : "unavailable", reasons: parsed.reasons, poolMb: parsed.pool, headroomMb: parsed.headroom });
+      resolve({ ...base, status: parsed.available ? "ready" : "unavailable", reasons: parsed.reasons, poolMb: parsed.pool, headroomMb: parsed.headroom, residentModels: parsed.residentModels });
     });
   });
 }
@@ -363,26 +367,23 @@ export async function rememberAntigravitySuccess() {
   await rename(temporary, file);
 }
 
-// nativeChairTurns: receipts from record_native_chair_turn (their summary may end with a VOTE: line). One Bridge
-// collaboration has one Claude slot, so in an L3 roundtable with Fable the slot runs Fable (models.claude) and Claude
-// (Opus) takes part as the native chair: its receipt ballot counts as "claude", after the delegated turns.
-export function voteOutcome(turns, options, nativeChairTurns = []) {
+// L3 roster (user decision 2026-12-13, final): Fable, Antigravity and Codex Astra propose and vote, one ballot per seat.
+// The Claude seat of a collaboration is Fable (models.claude); only while Fable's weekly window is exhausted does Opus
+// sit in it. Either way it is one seat and one ballot (the latest), marked with the model family that cast it. Claude
+// Opus as the orchestrator / native chair does not vote: native chair receipts are not ballots. The local worker
+// never votes.
+export function voteOutcome(turns, options) {
   const ballots = new Map();
-  const chairBallots = (nativeChairTurns ?? [])
-    .filter(receipt => priority.includes(receipt?.provider) && typeof receipt.summary === "string")
-    .map(receipt => ({ agent: receipt.provider, message: receipt.summary, number: null, native: true }));
-  for (const turn of [...(turns ?? []), ...chairBallots]) {
-    // The local worker never votes. Fable (provider claude with a Fable model) is an equal L3 voter of its own
-    // (user decision 2026-12-13), so its ballot does not replace a Claude (Opus) ballot.
+  for (const turn of turns ?? []) {
     if (!priority.includes(turn.agent) || typeof turn.message !== "string") continue;
     const line = turn.message.split("\n").findLast(value => value.startsWith("VOTE:"));
     if (!line) continue;
     const routing = turn.metadata?.modelRouting;
-    const voter = !turn.native && turn.agent === "claude" && quotaModelFamily(routing?.model ?? routing?.requestedModel ?? turn.model) === "fable" ? "fable" : turn.agent;
+    const family = turn.agent === "claude" ? quotaModelFamily(routing?.model ?? routing?.requestedModel ?? turn.model) : null;
     try {
       const ballot = JSON.parse(line.slice(5));
       if (Object.hasOwn(options, ballot.choice) && typeof ballot.reason === "string" && ballot.reason.trim()) {
-        ballots.set(voter, { voter, choice: ballot.choice, reason: ballot.reason.slice(0, 3000), turn: turn.number, ...(turn.native ? { source: "native-chair" } : {}) });
+        ballots.set(turn.agent, { voter: turn.agent, choice: ballot.choice, reason: ballot.reason.slice(0, 3000), turn: turn.number, ...(family ? { model: family } : {}) });
       }
     } catch {}
   }

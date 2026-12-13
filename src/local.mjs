@@ -39,6 +39,17 @@ export function declaredGpu(gpu, text) {
   return { mb, minutes: line[3] ? Number(line[3]) : null, source: `task line "${line[0].trim()}"` };
 }
 
+// Where a word stands as a command to run rather than a mention: at the start of a line (after an optional "$ ", list
+// marker or quote-free indent), after a shell separator (; && || | ( backtick $( ), or after an imperative verb ("run
+// lsw-apply", "then call ..."). Mentions ("the lsw-apply log", 'print("lsw-apply done")', "grep lsw-apply README.md",
+// "docs/lsw-apply.md") are not commands. The worker's sandbox, its permission rules and gpu-share refuse these
+// commands at run time anyway; this guard only sends such tasks to Claude Sonnet up front.
+const COMMAND_POSITION = String.raw`(?:^[ \t]*(?:\$[ \t]+|[-*][ \t]+|\d+[.)][ \t]+)?|[;&|(\x60][ \t]*|\$\([ \t]*|\b(?:run|runs|running|execute|exec|call|invoke|use|using|with|via|then|and|or|sudo|env|nohup|time)[ \t]+)`;
+const PATH_PREFIX = String.raw`(?:[~.\w$/{}-]*\/)?`;
+const atCommand = (word, after = String.raw`(?![\w.-]*\w)`) => new RegExp(`${COMMAND_POSITION}${PATH_PREFIX}${word}${after}`, "im");
+// An HTTP call to llama-swap: a URL with a host, a shell variable or a port before the path, or curl/wget/http on the line.
+const httpCall = path => new RegExp(String.raw`(?:(?:https?:\/\/[^\s/'"]+|\$\{?\w+\}?|:\d+)${path}|\b(?:curl|wget|http|httpie)\b[^\n]*${path})`, "i");
+
 // Commands in the task or verification commands that the local worker can never run.
 export function gpuCommandFindings(text) {
   const findings = [];
@@ -56,13 +67,31 @@ export function gpuCommandFindings(text) {
     if (/^\d+$/.test(match[1])) findings.push({ kind: "share", mb: Number(match[1]), what: `gpu-share ${match[1]} MB` });
     else findings.push({ kind: "exclusive", what: `gpu-share ${match[1]} (exclusive)` });
   }
-  if (/\blsw-apply\b/.test(source)) findings.push({ kind: "exclusive", what: "lsw-apply (needs an exclusive share and restarts llama-swap)" });
-  if (/\/api\/models\/(pause|resume|unload)\b/.test(source)) findings.push({ kind: "swap", what: "llama-swap pause/resume/unload" });
-  if (/\/upstream\/[A-Za-z0-9_.:-]+/.test(source)) findings.push({ kind: "swap", what: "loading a llama-swap model (/upstream/<id>)" });
-  if (/\bllama-swap\b[^\n]{0,40}\b(restart|reload)\b|\blaunchctl\s+(kickstart|bootout|bootstrap|unload|load)\b/.test(source)) {
+  // only command forms, not mentions (see COMMAND_POSITION and httpCall above)
+  if (atCommand("lsw-apply").test(source)) findings.push({ kind: "exclusive", what: "lsw-apply (needs an exclusive share and restarts llama-swap)" });
+  if (httpCall(String.raw`\/api\/models\/(?:pause|resume|unload)\b`).test(source)) findings.push({ kind: "swap", what: "llama-swap pause/resume/unload" });
+  if (httpCall(String.raw`\/upstream\/[A-Za-z0-9_.:-]+`).test(source)) findings.push({ kind: "swap", what: "loading a llama-swap model (/upstream/<id>)" });
+  if (/\b(?:restart|reload|stop|kill)\s+(?:the\s+)?llama-swap\b|\bbrew\s+services\s+(?:restart|start|stop)\s+llama-swap\b|\b(?:pkill|killall)\b[^\n]*\bllama-swap\b|\blaunchctl\s+(?:kickstart|bootout|bootstrap|unload|load|stop|start)\b/i.test(source)) {
     findings.push({ kind: "swap", what: "restarting llama-swap or a LaunchAgent (deployment)" });
   }
   return findings;
+}
+
+// The resident default (gpu-lock's "resident:" line names the live one).
+export const LOCAL_DEFAULT_MODEL = "qwen4-35b-a3b";
+
+/**
+ * models.local must be a resident llama-swap model: the worker's run then takes only a 1 MB --uses-resident share.
+ * Any other model would take its whole capacities.gpu as a --via-swap share (51,000-71,000 MB for the chat models) and
+ * have llama-swap load it: beyond the shared headroom beside the resident model, and while users are away it may swap
+ * the resident model out. Returns null when allowed, else the reason. residentModels: from gpu-lock status (null when
+ * unknown: then only the resident default passes).
+ */
+export function checkLocalModel(model, residentModels = null) {
+  if (model === undefined || model === null || model === "") return null;
+  const residents = Array.isArray(residentModels) && residentModels.length ? residentModels : null;
+  if (residents ? residents.includes(model) : model === LOCAL_DEFAULT_MODEL) return null;
+  return `models.local "${model}" is not resident in llama-swap (resident: ${residents ? residents.join(", ") : `unknown; default ${LOCAL_DEFAULT_MODEL}`}): the local worker would reserve that model's whole llama-swap reservation (its capacities.gpu, 51000-71000 MB for the chat models) and load it, beyond the shared headroom beside the resident model, and could swap the resident model out while users are away. Leave models.local unset (the resident model) or`;
 }
 
 /**
@@ -70,7 +99,9 @@ export function gpuCommandFindings(text) {
  * the error message (ending with the Claude Sonnet hint). headroomMb: the shared headroom beside the resident model
  * from gpu-lock status (null when unknown: only exclusive needs are refused then).
  */
-export function checkLocalGpuPolicy({ text = "", verificationCommands = [], gpu = undefined, headroomMb = null, ownShareMb = LOCAL_OWN_SHARE_MB }) {
+export function checkLocalGpuPolicy({ text = "", verificationCommands = [], gpu = undefined, headroomMb = null, ownShareMb = LOCAL_OWN_SHARE_MB, model = undefined, residentModels = null }) {
+  const modelReason = checkLocalModel(model, residentModels);
+  if (modelReason) return `Not a task for the local worker with this model: ${modelReason} ${sonnetHint}`;
   const reasons = [];
   const cap = Number.isFinite(headroomMb) ? headroomMb - ownShareMb - LOCAL_GPU_MARGIN_MB : null;
   const declared = declaredGpu(gpu, text);

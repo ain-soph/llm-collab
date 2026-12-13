@@ -30,26 +30,33 @@ test("one latest ballot per provider, with two votes and a majority", () => {
   assert.equal(voteOutcome([vote("codex", "A", 1)], choices).winner, null);
 });
 
-test("Fable votes as its own L3 participant; the local worker never votes", () => {
+test("L3 seats: Fable holds the Claude seat (one ballot), Opus as native chair does not vote, the local worker never votes", () => {
   const fable = (choice, number) => ({ ...vote("claude", choice, number), metadata: { modelRouting: { model: "claude-fable-5-2" } } });
-  const outcome = voteOutcome([vote("claude", "A", 1), fable("A", 2), vote("codex", "B", 3), vote("local", "B", 4)], choices);
-  assert.equal(outcome.winner, "A");
-  assert.deepEqual(outcome.votes.map(entry => entry.voter).sort(), ["claude", "codex", "fable"]);
+  // one Claude seat: Fable's later ballot replaces an earlier Opus one (the Fable-exhausted substitute), never adds to it
+  const seat = voteOutcome([vote("claude", "A", 1), fable("B", 2), vote("codex", "A", 3), vote("local", "B", 4)], choices);
+  assert.deepEqual(seat.votes.map(entry => entry.voter).sort(), ["claude", "codex"]);
+  assert.equal(seat.votes.find(entry => entry.voter === "claude").model, "fable");
+  assert.equal(seat.winner, null);
   assert.equal(voteOutcome([vote("local", "A", 1), vote("codex", "A", 2)], choices).winner, null);
-  // L3 roundtable: the Bridge Claude slot runs Fable, Claude (Opus) votes as the native chair
-  const chair = [{ provider: "claude", summary: "Proposal C.\nVOTE: " + JSON.stringify({ choice: "B", reason: "Measured faster." }) }];
-  const four = voteOutcome([fable("A", 1), vote("antigravity", "B", 2), vote("codex", "B", 3)], choices, chair);
-  assert.equal(four.winner, "B");
-  assert.deepEqual(four.votes.map(entry => entry.voter).sort(), ["antigravity", "claude", "codex", "fable"]);
-  assert.equal(four.votes.find(entry => entry.voter === "claude").source, "native-chair");
+  // the three-family roundtable: Fable, Antigravity, Codex Astra
+  const three = voteOutcome([fable("A", 1), vote("antigravity", "B", 2), vote("codex", "B", 3)], choices);
+  assert.equal(three.winner, "B");
+  assert.deepEqual(three.votes.map(entry => entry.voter).sort(), ["antigravity", "claude", "codex"]);
+  // a native chair receipt is not a ballot (old signature: a third argument is ignored)
+  const chair = [{ provider: "claude", summary: "Synthesis.\nVOTE: " + JSON.stringify({ choice: "A", reason: "Opus prefers A." }) }];
+  assert.equal(voteOutcome([fable("B", 1), vote("antigravity", "A", 2), vote("codex", "B", 3)], choices, chair).counts.A, 1);
+  // Opus in the Claude seat (Fable's window exhausted) votes as that seat, without a model mark
+  assert.equal(voteOutcome([vote("claude", "A", 1), vote("codex", "A", 2)], choices).votes.find(entry => entry.voter === "claude").model, undefined);
 });
 
 test("gpu-lock status -> local worker availability and the shared headroom", async () => {
   const free = parseGpuLockStatus("free (0 of 82032 MB reserved)\nqueue:\nresident: qwen4-35b-a3b 51000 MB; shared shares beside them at most 31000 MB in all while users are around (pool 82032 MB)\nllama-swap: placeholders 0 MB held\n");
-  assert.deepEqual(free, { readable: true, available: true, reasons: [], pool: 82032, headroom: 31000 });
+  assert.deepEqual(free, { readable: true, available: true, reasons: [], pool: 82032, headroom: 31000, residentModels: ["qwen4-35b-a3b"] });
+  assert.deepEqual(parseGpuLockStatus("free (0 of 82032 MB reserved)\nresident: a,b 60000 MB; shared shares beside them at most 22000 MB in all while users are around (pool 82032 MB)\n").residentModels, ["a", "b"]);
   const busy = parseGpuLockStatus("reserved 82032 of 82032 MB; holders:\n  bench: 82032 MB, since x\nqueue: apply=82032MB(waiting 3s) w=4000MB(waiting 1s)\nllama-swap: paused for the holders\n");
   assert.deepEqual(busy.reasons, ["exclusive gpu-lock share held by bench", "exclusive gpu-lock request queued by apply", "llama-swap is paused"]);
   assert.equal(parseGpuLockStatus("free (0 of 82032 MB reserved)\nqueue:\n").headroom, 82032);
+  assert.equal(parseGpuLockStatus("free (0 of 82032 MB reserved)\nqueue:\n").residentModels, null);
   assert.equal(parseGpuLockStatus("").readable, false);
   const script = join(scratch, "gpu-lock");
   await writeFile(script, "#!/bin/sh\necho 'reserved 1 of 82032 MB; holders:'\necho '  local_worker_1: 1 MB (via llama-swap), since x'\necho 'queue:'\n", { mode: 0o755 });
