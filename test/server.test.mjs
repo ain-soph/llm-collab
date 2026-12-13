@@ -124,3 +124,20 @@ test("continue forwards verification fields for a work collaboration only", asyn
   assert.ok(!reviewPlain.result.isError);
   assert.equal(reviewPlain.forwarded.permissionProfile, undefined);
 });
+
+test("the role policy gives Codex an executor tier and a voting design tier (user decision 2026-12-13)", () => {
+  const instructions = client.getInstructions();
+  assert.match(instructions, /default executor tier \(gpt-6\.2-sol\) only writes low-complexity code/);
+  assert.match(instructions, /design tier \(Codex Astra: gpt-6\.3-astra at xhigh, selected per collaboration with models\.codex and reasoningEffort\.codex\)/);
+  assert.match(instructions, /may co-design test manifests, and votes/);
+  assert.match(instructions, /Claude, Antigravity and Codex Astra first write independent proposals/);
+  assert.match(instructions, /Settle performance disagreements with benchmark data, not votes\./);
+  assert.doesNotMatch(instructions, /Codex does not vote/);
+});
+
+test("delegated tasks carry the same role policy", async () => {
+  const { forwarded } = await call("start_collaboration", { task: "Design it.", mode: "review", agents: ["codex"] });
+  assert.match(forwarded.task, /^Design it\./);
+  assert.match(forwarded.task, /Codex has two tiers\./);
+  assert.doesNotMatch(forwarded.task, /Codex does not vote/);
+});
