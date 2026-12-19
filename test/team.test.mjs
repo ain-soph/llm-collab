@@ -30,22 +30,23 @@ test("one latest ballot per provider, with two votes and a majority", () => {
   assert.equal(voteOutcome([vote("codex", "A", 1)], choices).winner, null);
 });
 
-test("L3 seats: Fable holds the Claude seat (one ballot), Opus as native chair does not vote, the local worker never votes", () => {
+test("L3 seats: one Claude seat (one ballot, Opus since 2026-12-19), the native chair does not vote, the local worker never votes", () => {
+  // a Claude turn routed to another model family keeps that family as a mark on the seat's ballot
   const fable = (choice, number) => ({ ...vote("claude", choice, number), metadata: { modelRouting: { model: "claude-fable-5-2" } } });
-  // one Claude seat: Fable's later ballot replaces an earlier Opus one (the Fable-exhausted substitute), never adds to it
+  // one Claude seat: a later Claude ballot replaces an earlier one, never adds to it
   const seat = voteOutcome([vote("claude", "A", 1), fable("B", 2), vote("codex", "A", 3), vote("local", "B", 4)], choices);
   assert.deepEqual(seat.votes.map(entry => entry.voter).sort(), ["claude", "codex"]);
   assert.equal(seat.votes.find(entry => entry.voter === "claude").model, "fable");
   assert.equal(seat.winner, null);
   assert.equal(voteOutcome([vote("local", "A", 1), vote("codex", "A", 2)], choices).winner, null);
-  // the three-family roundtable: Fable, Antigravity, Codex Astra
-  const three = voteOutcome([fable("A", 1), vote("antigravity", "B", 2), vote("codex", "B", 3)], choices);
+  // the three-family roundtable: Claude Opus, Antigravity, Codex Astra
+  const three = voteOutcome([vote("claude", "A", 1), vote("antigravity", "B", 2), vote("codex", "B", 3)], choices);
   assert.equal(three.winner, "B");
   assert.deepEqual(three.votes.map(entry => entry.voter).sort(), ["antigravity", "claude", "codex"]);
   // a native chair receipt is not a ballot (old signature: a third argument is ignored)
   const chair = [{ provider: "claude", summary: "Synthesis.\nVOTE: " + JSON.stringify({ choice: "A", reason: "Opus prefers A." }) }];
-  assert.equal(voteOutcome([fable("B", 1), vote("antigravity", "A", 2), vote("codex", "B", 3)], choices, chair).counts.A, 1);
-  // Opus in the Claude seat (Fable's window exhausted) votes as that seat, without a model mark
+  assert.equal(voteOutcome([vote("claude", "B", 1), vote("antigravity", "A", 2), vote("codex", "B", 3)], choices, chair).counts.A, 1);
+  // Opus in the Claude seat votes as that seat, without a model mark
   assert.equal(voteOutcome([vote("claude", "A", 1), vote("codex", "A", 2)], choices).votes.find(entry => entry.voter === "claude").model, undefined);
 });
 

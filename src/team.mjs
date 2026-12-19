@@ -367,11 +367,11 @@ export async function rememberAntigravitySuccess() {
   await rename(temporary, file);
 }
 
-// L3 roster (user decision 2026-12-13, final): Fable, Antigravity and Codex Astra propose and vote, one ballot per seat.
-// The Claude seat of a collaboration is Fable (models.claude); only while Fable's weekly window is exhausted does Opus
-// sit in it. Either way it is one seat and one ballot (the latest), marked with the model family that cast it. Claude
-// Opus as the orchestrator / native chair does not vote: native chair receipts are not ballots. The local worker
-// never votes.
+// L3 roster (user decision 2026-12-19, replacing 2026-12-13): Claude Opus, Antigravity and Codex Astra propose and vote,
+// one ballot per seat. The Claude seat is an Opus participant (models.claude unset; Fable is not used). It is one seat
+// and one ballot (the latest), marked with the model family that cast it when that family has its own windows. The
+// orchestrator / native chair (the Claude Code main window, a different role) does not vote: native chair receipts are
+// not ballots. The local worker never votes.
 export function voteOutcome(turns, options) {
   const ballots = new Map();
   for (const turn of turns ?? []) {

@@ -138,15 +138,18 @@ test("the role policy: L1 local worker then Claude Sonnet, three equal L3 partic
   assert.match(instructions, /must not design experiments, choose which tests to run, skip tests, change thresholds, or draw conclusions, and the orchestrator verifies their output/);
   assert.match(instructions, /small GPU jobs that fit beside the resident model are fine \(it runs them with gpu-share MB -- COMMAND/);
   assert.match(instructions, /anything needing an exclusive gpu-lock share \(benchmarks, speed tests, lsw-apply, deployment, restarts, llama-swap config or model swaps\), a GPU share above the shared headroom, GPU work longer than its 60-minute limit, network or installs goes to Claude Sonnet/);
-  assert.match(instructions, /three equal participants from three model families: Fable \(claude-fable-5-2 at high effort: provider claude with models\.claude, under the user's standing authorization\), Antigravity and Codex Astra \(gpt-6\.3-astra at xhigh\)/);
-  assert.match(instructions, /Claude \(Opus\) does not propose or vote in L3: it orchestrates/);
-  assert.match(instructions, /only while Fable's weekly window is exhausted does an Opus subagent take that seat/);
+  assert.match(instructions, /three equal participants from three model families: Claude Opus \(provider claude without models\.claude, so the configured claude-opus-5-5 at high effort; allowClaudeFable false\), Antigravity \(Neon planner \+ Hydrogen executor\) and Codex Astra \(gpt-6\.3-astra at xhigh\)/);
+  assert.match(instructions, /Fable is not used in any discussion or collaboration \(user decision 2026-12-19\)/);
+  assert.match(instructions, /The Claude seat is an Opus participant dispatched into the collaboration; it is a different role from the Claude Code main window\./);
+  assert.match(instructions, /The main window \(the orchestrator, also the native chair when it hosts the roundtable\) does not propose or vote/);
+  assert.match(instructions, /A collaboration has one Claude seat with one ballot\./);
+  assert.match(instructions, /agents claude, antigravity and codex without models\.claude \(the Claude seat is Opus; never Fable, allowClaudeFable false\)/);
   assert.match(instructions, /Native chair receipts are not ballots\./);
   assert.match(instructions, /writes an independent proposal, reviews the others' proposals and implementations/);
-  assert.match(instructions, /Antigravity, Codex Astra and Fable are used only for such hard technical work, never for chores/);
+  assert.match(instructions, /Antigravity, Codex Astra and the Opus L3 seat are used only for such hard technical work, never for chores/);
   assert.match(instructions, /Settle performance disagreements with benchmark data, not votes\./);
   assert.match(instructions, /The local worker never votes\./);
-  for (const gone of [/gpt-6\.2-sol/, /Codex Sol/, /executor tier/, /two tiers/, /advisor/i, /Fable[^.]*(review(er)? only|gate)/, /four equal/, /counts as Claude's ballot/]) {
+  for (const gone of [/gpt-6\.2-sol/, /Codex Sol/, /executor tier/, /two tiers/, /advisor/i, /Fable[^.]*(review(er)? only|gate)/, /four equal/, /counts as Claude's ballot/, /claude-fable/, /standing authorization/, /Fable's/, /Fable \(/]) {
     assert.doesNotMatch(instructions, gone);
   }
 });
