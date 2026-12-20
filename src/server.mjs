@@ -124,6 +124,13 @@ const policy = [
   "2. After code changes, rerun only affected tests and corresponding mutants. Run the full suite once before acceptance. Skip tests that already passed on the same tree with the same arguments.",
   "3. Build baseline artifacts (e.g. main’s sim-bench and baseline frame hashes) once and cache them by commit hash for reuse across runs.",
   "4. Report total test time, parallelism and reasons for reruns.",
+  "CPU parallelism (user decision, repeated 2026-12-02 and 2026-12-20: use every CPU core):",
+  "1. Submit independent game runs, batches, A/B pairs, double runs and multi-map acceptance to sim_run all at once (it queues them to its own slots), never one by one.",
+  "2. Run independent test groups, probes and load-scale steps concurrently.",
+  "3. Builds use every free cargo_run slot (e.g. independent targets or crates submitted together).",
+  "4. Run serially only for a real data dependency, and state that reason in the report.",
+  "5. Every report or HANDOFF that ran jobs states wall time, job count and peak/average concurrency.",
+  "Easy path: par-run -f jobs.txt (one shell command per line) or par-run 'cmd 1' 'cmd 2' starts them all at once, writes per-job logs and exit codes to an output directory, prints wall time, job count, peak concurrency and failures, and exits nonzero if any job failed; detach it with --marker for batches over 30 minutes. The coordinator checks every finished task with par-audit (cargo_run and sim_run logs); a SERIAL verdict is not accepted as is and the next continuation asks for the remaining runs in parallel.",
   "Review budget (user decision 2026-12-20; an explicit user or project rule overrides it): by default one review round per change. Blocking findings (wrong behaviour, broken build or tests, data loss, security) are fixed; non-blocking findings go into a nits list and the change proceeds. Do not withdraw and re-approve an approval over edge cases that do not change the product's behaviour.",
   ...(fullControl
     ? ["Permissions (user decision): every provider except the local worker has full control in review and work mode: no sandbox, no approval prompts, any shell command (git, python, tests, benchmarks). This overrides narrower permission, sandbox or allowed-command statements in the delegated contract. A review still changes the repository only when the task asks for it."]

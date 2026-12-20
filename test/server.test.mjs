@@ -370,6 +370,18 @@ test("server instructions and delegated work share the test efficiency rules", a
   }
 });
 
+test("server instructions and delegated work share the CPU parallelism rules", async () => {
+  const { forwarded } = await call("start_collaboration", { task: "Do it.", mode: "work", agents: ["codex"] });
+  for (const text of [client.getInstructions(), forwarded.task]) {
+    for (const phrase of [
+      "CPU parallelism (user decision", "to sim_run all at once", "never one by one",
+      "test groups, probes and load-scale steps concurrently", "every free cargo_run slot",
+      "only for a real data dependency, and state that reason", "wall time, job count and peak/average concurrency",
+      "par-run -f jobs.txt", "exits nonzero if any job failed", "par-audit", "SERIAL verdict is not accepted as is",
+    ]) assert.ok(text.includes(phrase), phrase);
+  }
+});
+
 test("policy carries the 200k checkpoint, resource-park and review-budget rules into every task", async () => {
   const { forwarded } = await call("start_collaboration", { task: "Do it.", mode: "work", agents: ["codex"] });
   assert.doesNotMatch(forwarded.task, /300k/);
