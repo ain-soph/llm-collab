@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 const scratch = await mkdtemp(join(tmpdir(), "llm-collab-test-"));
+process.env.HOME = scratch;
 process.env.BRIDGE_COLLABORATION_DIR = scratch;
 const { exportHandoff, latestHandoff, localWorkerStatus, parseGpuLockStatus, voteOutcome } = await import("../src/team.mjs");
 

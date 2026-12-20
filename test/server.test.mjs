@@ -1,6 +1,9 @@
+import { once } from "node:events";
+import { realpathSync } from "node:fs";
+import { slot } from "../src/slot.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -12,6 +15,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const fixture = fileURLToPath(new URL("../test-fixtures/fake-bridge", import.meta.url));
 const serverPath = fileURLToPath(new URL("../src/server.mjs", import.meta.url));
 const scratch = await mkdtemp(join(tmpdir(), "llm-collab-server-"));
+await mkdir(join(scratch, "state"));
 const workspace = join(scratch, "ws");
 execFileSync("git", ["init", "-q", workspace]);
 const log = join(scratch, "bridge.log");
@@ -21,15 +25,17 @@ const gpuStatus = join(scratch, "gpu-status.txt");
 await writeFile(gpuStatus, "free (0 of 82032 MB reserved)\nqueue:\nresident: qwen4-35b-a3b 51000 MB; shared shares beside them at most 31000 MB in all while users are around (pool 82032 MB)\nllama-swap: placeholders 0 MB held\n");
 const fakeGpuLock = join(scratch, "gpu-lock");
 await writeFile(fakeGpuLock, `#!/bin/sh\ncat ${gpuStatus}\n`, { mode: 0o755 });
+const runner = join(scratch, "stub");
+await writeFile(runner, '#!/bin/sh\necho entered >> "$HOME/requests"\necho ready\nread input || exit 0\n', { mode: 0o755 });
 const client = new Client({ name: "server-test", version: "1.0.0" });
 await client.connect(new StdioClientTransport({
   command: process.execPath,
   args: [serverPath],
   cwd: workspace,
   env: {
-    ...process.env, NODE_BIN: process.execPath, BRIDGE_RUNTIME_ROOT: fixture, BRIDGE_DEFAULT_WORKSPACE: workspace,
+    ...process.env, HOME: scratch, NODE_BIN: process.execPath, BRIDGE_RUNTIME_ROOT: fixture, BRIDGE_DEFAULT_WORKSPACE: workspace,
     BRIDGE_WORKSPACE_ROOT: "/", BRIDGE_FULL_CONTROL: "1", BRIDGE_COLLABORATION_DIR: join(scratch, "state"),
-    FAKE_BRIDGE_LOG: log, AGY_MODEL: "", LOCAL_WORKER_GPU_LOCK: fakeGpuLock, BRIDGE_CLAUDE_FABLE_AUTHORIZATION: "standing",
+    BRIDGE_LLM_COLLAB_AGY: "/usr/bin/false", LOCAL_WORKER_RUN: runner, FAKE_BRIDGE_LOG: log, AGY_MODEL: "", LOCAL_WORKER_GPU_LOCK: fakeGpuLock, BRIDGE_CLAUDE_FABLE_AUTHORIZATION: "standing",
   },
   stderr: "ignore",
 }));
@@ -150,7 +156,7 @@ test("delegated tasks carry the same role policy", async () => {
   const { forwarded } = await call("start_collaboration", { task: "Design it.", mode: "review", agents: ["codex"] });
   assert.match(forwarded.task, /^Design it\./);
   assert.match(forwarded.task, /Delegated turns must never call llm-collab/);
-  assert.match(forwarded.task, /Never dispatch provider local or Fable/);
+  assert.match(forwarded.task, /本地 worker 全机最多同时 1 个；忙时自动转 Sonnet.*不能实现、调试、分析、验收、判断或投票.*Never dispatch Fable/);
   assert.ok(forwarded.task.includes(client.getInstructions().split("\n").find(line => line.startsWith("Roles ("))));
   assert.doesNotMatch(forwarded.task, /Codex has two tiers/);
 });
@@ -275,4 +281,43 @@ test("Fable under the standing authorization: allowClaudeFable only when Claude 
   assert.equal(resumed.forwarded.allowClaudeFable, true);
   const plain = await call("continue_collaboration", { collaborationId: "bridge-review", message: "Next." });
   assert.equal("allowClaudeFable" in plain.forwarded, false);
+});
+
+test("busy work, strict, review and continue bypass FIFO and transfer in place", async () => {
+  const owner = spawn(slot, [], { env: { ...process.env, HOME: scratch, BRIDGE_LLM_COLLAB_RUN: runner } });
+  const closed = once(owner, "close");
+  try {
+    assert.equal(await Promise.race([once(owner.stdout, "data").then(() => true), closed.then(() => false)]), true);
+    const status = (await client.callTool({ name: "team_status", arguments: {} })).structuredContent.executors[0];
+    assert.equal(status.holder.pid, owner.pid);
+    assert.equal(status.status, "unavailable");
+    for (const args of [
+      { mode: "work", models: { claude: "claude-opus-5-5" }, reasoningEffort: { claude: "high" } },
+      { mode: "work", task: "slot fixture skip local probe" },
+      { mode: "work", l1Fallback: false },
+      { mode: "review" },
+      { collaborationId: "bridge-local", message: "slot fixture" },
+    ]) {
+      const { result, forwarded } = args.message ? await call("continue_collaboration", args)
+        : await call("start_collaboration", { task: "slot fixture", agents: ["local"], ...args });
+      assert.ok(!result.isError, result.content[0].text);
+      assert.equal(forwarded.allowClaudeFable, false);
+      const { failure, turns: [turn] } = result.structuredContent;
+      assert.match(failure.reason, /本地 worker 正忙/);
+      assert.equal(failure.nextAgent, "claude");
+      assert.equal(turn.workspace, realpathSync(workspace));
+      assert.equal(turn.agent, "claude");
+      assert.equal(turn.models.claude, "claude-sonnet-5-5");
+      assert.equal(turn.reasoningEffort.claude, "medium");
+      assert.deepEqual(turn.modelFallbacks.claude, []);
+    }
+    assert.equal(await readFile(join(scratch, "requests"), "utf8"), "entered\n");
+  } finally {
+    owner.kill("SIGKILL");
+    await closed;
+  }
+  const status = (await client.callTool({ name: "team_status", arguments: {} })).structuredContent.executors[0];
+  assert.equal(status.holder, undefined);
+  const { result } = await call("continue_collaboration", { collaborationId: "bridge-local", message: "slot fixture" });
+  assert.equal(result.structuredContent.turns[0].agent, "local");
 });

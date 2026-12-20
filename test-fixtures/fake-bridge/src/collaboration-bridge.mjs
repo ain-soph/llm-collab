@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 // Fake Bridge for server tests: advertises start/continue/get_collaboration with the verification
 // fields and appends every call's arguments to FAKE_BRIDGE_LOG (one JSON line each).
 import { appendFileSync } from "node:fs";
@@ -37,7 +39,12 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     const view = { id: params.arguments.collaborationId, ...(params.arguments.detail === "full" ? found : compact) };
     return { structuredContent: view, content: [{ type: "text", text: JSON.stringify(view) }] };
   }
-  const result = { ok: true };
+  const args = params.arguments;
+  const run = (args.task || args.message || "").startsWith("slot fixture");
+  const job = args.message ? { ...collaborations[args.collaborationId], ...args } : args;
+  const result = run ? JSON.parse(execFileSync(process.execPath, [
+    fileURLToPath(new URL("../scripts/collaboration-worker.mjs", import.meta.url)), JSON.stringify(job),
+  ], { env: { ...process.env, LOCAL_WORKER_RUN: "" }, encoding: "utf8" })) : { ok: true };
   return { structuredContent: result, content: [{ type: "text", text: JSON.stringify(result) }] };
 });
 await server.connect(new StdioServerTransport());

@@ -1,3 +1,4 @@
+import { busy, holder } from "./slot.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -334,7 +335,7 @@ export async function teamStatus() {
     coordinatorCandidate: (quotas.find(entry => entry.status === "ready") ?? quotas.find(entry => entry.status === "unknown"))?.provider ?? null,
     quotas,
     executors: [await localWorkerStatus()],
-    note: "Unknown quota is not proof of eligibility. Confirm availability or let the bridge handle a verified provider failure. source last-reading means the latest probe failed and the most recent successful reading is used until its window resets. executors: the local worker (provider local) has no external quota; it is unavailable while gpu-lock holds or queues an exclusive share or llama-swap is paused (use Claude Sonnet then).",
+    note: "Unknown quota is not proof of eligibility. Confirm availability or let the bridge handle a verified provider failure. source last-reading means the latest probe failed and the most recent successful reading is used until its window resets. executors: the local worker (provider local) has no external quota; holder.pid identifies the busy slot. It is unavailable while occupied, while gpu-lock holds or queues an exclusive share or llama-swap is paused (use Claude Sonnet then).",
   };
 }
 
@@ -380,7 +381,18 @@ export function parseGpuLockStatus(text) {
   return { readable: true, available: reasons.length === 0, reasons, pool, headroom: headroom ?? pool, residentModels };
 }
 
-export function localWorkerStatus({ command = localWorkerPaths.gpuLock, timeoutMs = 10_000 } = {}) {
+export async function localWorkerStatus(options) {
+  const status = await gpuStatus(options);
+  try {
+    const owner = holder();
+    if (!owner) return status;
+    return { ...status, status: "unavailable", holder: owner, reasons: [busy, ...status.reasons] };
+  } catch {
+    return { ...status, status: "unavailable", reasons: ["Cannot inspect local worker slot", ...status.reasons] };
+  }
+}
+
+function gpuStatus({ command = localWorkerPaths.gpuLock, timeoutMs = 10_000 } = {}) {
   return new Promise(resolve => {
     const base = { provider: "local", quota: "local (no external quota)", remainingPercent: null, source: "gpu-lock status" };
     let child;

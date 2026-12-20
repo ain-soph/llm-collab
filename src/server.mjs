@@ -1,3 +1,4 @@
+import { bridgeEnvironment } from "./slot.mjs";
 import { execFileSync } from "node:child_process";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -47,7 +48,7 @@ await upstream.connect(new StdioClientTransport({
   command,
   args: [join(process.env.BRIDGE_RUNTIME_ROOT, "src/collaboration-bridge.mjs")],
   cwd: workspace,
-  env: { ...process.env },
+  env: bridgeEnvironment(process.env),
 }));
 
 const statusTool = {
@@ -116,14 +117,14 @@ const policy = [
     ? ["Permissions (user decision): every provider except the local worker has full control in review and work mode: no sandbox, no approval prompts, any shell command (git, python, tests, benchmarks). This overrides narrower permission, sandbox or allowed-command statements in the delegated contract. A review still changes the repository only when the task asks for it."]
     : codexYolo ? ["Delegated Codex turns run without a sandbox or approval prompts (user decision), in review and work mode alike; this overrides any sandbox statement in the Codex contract text."] : []),
   "Local worker (provider local): the GPU, Waiting and Permissions lines above do not apply to it. It always runs in its kernel sandbox under its own contract, which takes precedence for it: writes only in its checkout, no network, never gpu-lock, llama-swap, model loading, timing or benchmarks; a small GPU job runs only as gpu-share MB -- COMMAND (never in a read-only review turn).",
-  "Roles (2026-12-19): The Claude Opus 5.5 high main window only communicates with the user, forwarding requests and events to the current scheduler and relaying results. Each Claude main window (chat session) runs its own Gemini 4 Neon high scheduler instance with a separate agy conversation, rules file, state ledger, watch list and inbox. Windows never share schedulers or subtasks. Never dispatch, continue or track another window's work. Astra high fallback applies independently to each instance. Before dispatch check team_status.scheduler. At Antigravity (agy) 5-hour remaining <= 5% or weekly remaining <= 2%, stop new dispatches and save open tasks, collaboration IDs, running processes, marker paths and next step with save_team_handoff. GPT 6.3 Astra high takes over scheduling from that window’s summary with agents:[\"codex\"], reasoningEffort:{codex:\"high\"}. If the route is null, verify quota before switching. Neon resumes when both windows are above their thresholds. Either scheduler only dispatches, tracks progress and summarizes results for the main window. As scheduler it neither codes nor researches. Delegated turns must never call llm-collab. GPT 6.3 Astra medium handles implementation, debugging, analysis, merges and experiments. Claude Opus 5.5 medium handles simple tasks. Claude Sonnet 5.5 medium handles only checklist edits, prescribed commands and raw output collection. Never dispatch provider local or Fable. Keep allowClaudeFable false. For complex features Astra high, Opus high and Neon high independently propose, cross-review and vote as participants. The scheduler records the decision with record_decision. One party implements, the others review. Settle performance disagreements with benchmarks. Use distinct taskBranch values for parallel tasks in one repository.",
+  "Roles (2026-12-20): The Claude Opus 5.5 high main window only communicates with the user, forwarding requests and events to the current scheduler and relaying results. Each Claude main window (chat session) runs its own Gemini 4 Neon high scheduler instance with a separate agy conversation, rules file, state ledger, watch list and inbox. Windows never share schedulers or subtasks. Never dispatch, continue or track another window's work. Astra high fallback applies independently to each instance. Before dispatch check team_status.scheduler. At Antigravity (agy) 5-hour remaining <= 5% or weekly remaining <= 2%, stop new dispatches and save open tasks, collaboration IDs, running processes, marker paths and next step with save_team_handoff. GPT 6.3 Astra high takes over scheduling from that window’s summary with agents:[\"codex\"], reasoningEffort:{codex:\"high\"}. If the route is null, verify quota before switching. Neon resumes when both windows are above their thresholds. Either scheduler only dispatches, tracks progress and summarizes results for the main window. As scheduler it neither codes nor researches. Delegated turns must never call llm-collab. GPT 6.3 Astra medium handles implementation, debugging, analysis, merges and experiments. Claude Opus 5.5 medium handles simple tasks. Claude Sonnet 5.5 medium handles only checklist edits, prescribed commands and raw output collection. 本地 worker 全机最多同时 1 个；忙时自动转 Sonnet。local 是最低一档可选席位，只优先做给定命令、收集输出、逐条改文本、整理日志等机械杂活，拿不准交 Sonnet。local 不能实现、调试、分析、验收、判断或投票。Never dispatch Fable. Keep allowClaudeFable false. For complex features Astra high, Opus high and Neon high independently propose, cross-review and vote as participants. The scheduler records the decision with record_decision. One party implements, the others review. Settle performance disagreements with benchmarks. Use distinct taskBranch values for parallel tasks in one repository.",
 ].join("\n");
 
 const instructions = [
   policy,
   "Use list_collaborations to locate existing work by task ID, get_collaboration for plan and evidence (including latestHandoff), and continue_collaboration for a follow-up on that same ID.",
   "Use start_collaboration for most work with agents:[\"codex\"], mode:\"work\", reasoningEffort:{codex:\"medium\"}. For repository changes supply workspace with origin, taskBranch and stable resumeKey.",
-  "For simple tasks use agents:[\"claude\"], reasoningEffort:{claude:\"medium\"} without models.claude. For chores add models:{claude:\"claude-sonnet-5-5\"}.",
+  "For simple tasks use agents:[\"claude\"], reasoningEffort:{claude:\"medium\"} without models.claude. For uncertain mechanical chores add models:{claude:\"claude-sonnet-5-5\"}.",
   "For read-only discussion (no commands or writes) use agents:[\"codex\",\"claude\",\"antigravity\"], mode:\"review\", reasoningEffort:{codex:\"high\",claude:\"high\"}, models:{antigravity:\"gemini-4-neon-high\"}.",
   "start_collaboration accepts any existing directory as workspace (absolute, or relative to the default workspace); omit it for the registered workspace. The directory must be a Git repository; work mode without taskBranch writes in that checkout directly, and taskBranch makes a private clone under <workspace>/.bridge/writer-checkouts/.",
   "Use workspace_status (optionally with workspace) to find a checkout's Git state and the production directory.",
@@ -155,7 +156,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
     if (tool.name === "start_collaboration") {
       properties.l1Fallback = {
         type: "boolean",
-        description: `Work mode with the local worker as writer (an L1 executor lane): append Claude on standby with models.claude ${L1_FALLBACK_MODEL} and reasoningEffort.claude ${L1_FALLBACK_EFFORT} unless set, so a definite local failure hands it the same checkout. Default true; false keeps the lane local-only.`,
+        description: `Work mode with the local worker as writer (an L1 executor lane): append Claude on standby with models.claude ${L1_FALLBACK_MODEL} and reasoningEffort.claude ${L1_FALLBACK_EFFORT} unless set, so a definite local failure hands it the same checkout. Default true; false disables ordinary failover. 本地 worker 全机最多同时 1 个；忙时自动转 Sonnet。`,
       };
       properties.workspace = {
         type: "string",
@@ -267,6 +268,7 @@ async function localArguments(name, args) {
     clean.workspace = workspaceFor(clean.workspace);
     clean.agents ??= participants;
     if (clean.agents.includes("local")) {
+      clean.allowClaudeFable = false;
       await guardLocalTask({ text: args.task, verificationCommands: args.verificationCommands, gpu: args.gpu, model: clean.models?.local });
       Object.assign(clean, applyLocalLane(clean, { l1Fallback: args.l1Fallback !== false }));
     }
@@ -303,8 +305,9 @@ async function localArguments(name, args) {
   }
   if (name === "continue_collaboration") {
     delete clean.workProfile;
-    const current = fullControl || verificationSupplied || fableStanding || args.gpu || args.models?.local ? await collaborationSummary(clean.collaborationId) : null;
+    const current = await collaborationSummary(clean.collaborationId);
     if (current?.agents?.includes("local")) {
+      clean.allowClaudeFable = false;
       await guardLocalTask({ text: args.message, verificationCommands: args.verificationCommands, gpu: args.gpu, model: clean.models?.local });
     }
     // Bridge resets Fable authorization on every continuation: re-grant it under the standing authorization when this

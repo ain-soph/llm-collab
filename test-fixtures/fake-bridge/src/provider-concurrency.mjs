@@ -2,3 +2,8 @@
 export function verificationCommandsReenteringPool({ provider, verificationCommands = [] } = {}) {
   return verificationCommands.filter(command => command.trim().split(/\s+/)[0] === provider);
 }
+
+export async function acquireProviderCapacity(root, { provider }) {
+  if (provider === "local") throw new Error("unexpected local FIFO");
+  return { provider, release: async () => {} };
+}
