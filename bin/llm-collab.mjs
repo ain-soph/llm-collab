@@ -52,6 +52,14 @@ try {
     if (!isAbsolute(value) && value.includes(sep)) providers[name] = resolve(directory, value);
   }
 
+  // Rotation warning thresholds (src/rotation.mjs): cumulative tokens and continues of one collaboration; 0 disables.
+  const rotation = {};
+  for (const [key, name] of [["rotationTokens", "BRIDGE_ROTATION_TOKENS"], ["rotationContinues", "BRIDGE_ROTATION_CONTINUES"]]) {
+    if (config[key] === undefined || config[key] === null) continue;
+    if (!Number.isInteger(config[key]) || config[key] < 0) throw new Error(`${key} in ${file} must be a non-negative integer (0 disables).`);
+    rotation[name] = String(config[key]);
+  }
+
   if (values.check) {
     console.log("Configuration OK. External Bridge entry and Git workspace verified.");
     process.exit(0);
@@ -73,6 +81,7 @@ try {
     // then sets Bridge's allowClaudeFable for collaborations whose Claude route is a Fable model. Anything else (or
     // absent) keeps Bridge's per-request opt-in.
     BRIDGE_CLAUDE_FABLE_AUTHORIZATION: config.claudeFable === "standing" ? "standing" : "",
+    ...rotation,
     BRIDGE_COLLABORATION_DIR: state,
     BRIDGE_CODEX_HOME: join(state, "codex"),
     BRIDGE_LLM_COLLAB_PRODUCTION: config.productionRoot == null ? "" : directoryFromConfig("productionRoot"),

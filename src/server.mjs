@@ -9,6 +9,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { priority, teamStatus, voteOutcome, exportHandoff, latestHandoff, localWorkerStatus, quotaModelFamily } from "./team.mjs";
 import { applyLocalLane, checkLocalGpuPolicy, L1_FALLBACK_EFFORT, L1_FALLBACK_MODEL } from "./local.mjs";
+import { rotationAdvice, rotationThresholds, collaborationLoad, withRotationAdvice } from "./rotation.mjs";
 import { verificationArguments, verificationDescriptions, verificationFields, verificationNote } from "./verification.mjs";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
@@ -29,6 +30,8 @@ const selectable = [...priority, "local"];
 // model. Without the setting the old behaviour holds (the caller passes allowClaudeFable itself). Since 2026-12-19 the
 // deployment uses Opus and leaves standing authorization unset.
 const fableStanding = process.env.BRIDGE_CLAUDE_FABLE_AUTHORIZATION === "standing";
+// Rotation warning thresholds (llm-collab.json rotationTokens / rotationContinues; see rotation.mjs).
+const rotation = rotationThresholds(process.env);
 const forwarded = new Set([
   "start_collaboration", "get_collaboration", "list_collaborations",
   "continue_collaboration", "steer_collaboration", "cancel_collaboration", "record_decision",
@@ -112,7 +115,10 @@ const policy = [
   "On a reversible technical disagreement, each provider should emit one line VOTE: followed by JSON containing choice (an agreed short option id) and reason. The coordinator uses tally_team_vote after the discussion. A tie or fewer than two agreeing votes triggers another bounded discussion or escalation. The user's explicit decisions and required publication or deployment authorization are fixed inputs.",
   "GPU: all GPU work (tests, benchmarks, loading models) must follow the gpu-lock rules in the AGENTS.md of the target repository or production directory: acquire the lock right before using the GPU and release it immediately afterwards. (Not for the local worker: see the local worker line.)",
   "Waiting (user decision): never wait on long jobs or the gpu-lock queue with short polling loops; every wake re-reads the whole context. Run each GPU stage as one background command (for example Claude Code run_in_background Bash) that, in order, waits for gpu-lock (repeat acquire while it exits 1), runs the memguard-wrapped jobs, releases through a trap set at the top level of the script (not inside a zsh function, where an EXIT trap fires early), and writes its results to a file; then end the turn and let the exit notification wake you. Use run_in_background directly on the job only for short jobs the same agent will certainly wait out: a job started that way belongs to the launching agent, keeps waking it after a handoff, and the orchestrator cannot stop that agent safely. Long jobs that may outlive the launching agent (training, long evals, anything that may span a handoff) run detached (nohup plus setsid; on macOS, which has no setsid command, perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV'), with the gpu-lock acquire loop and the release trap at the top level of the script, and write a marker file (exit code) when done; the agent waits with one small background watcher that exits when the marker appears. Everything else stays: acquire right before use and release immediately. An optional fallback heartbeat is a background sleep of at least 30 minutes: check once, then re-arm. Never sleep or poll at shorter intervals; this includes get_collaboration status polling, whatever cadence the bridge runtime suggests. If a job is still running at its predicted end, check every ~30 minutes. Never end a turn with pending work and nothing that will wake you. The orchestrator does not check proactively either; it relies on completion notifications.",
-  "Context hygiene: at each stage boundary a long task writes a checkpoint file (state, numbers, commits, next step) in its run directory. A subagent whose context is about 300k tokens or more writes that checkpoint and reports before a long wait or a new stage; the orchestrator continues with a fresh agent that reads the checkpoint instead of keeping one huge agent alive. The quota handoff uses the same checkpoint files. A handoff checkpoint lists every still-running process or job (pid, command, marker path, whether a gpu-lock share is held and its name); the new agent takes over those waits with its own watcher, the retired agent owns nothing, and the orchestrator stops it once that is confirmed.",
+  "Context hygiene: at each stage boundary a long task writes a checkpoint file (state, numbers, commits, next step) in its run directory. A subagent whose context is about 200k tokens or more writes that checkpoint and reports before a long wait or a new stage; the orchestrator continues with a fresh agent that reads the checkpoint instead of keeping one huge agent alive. The quota handoff uses the same checkpoint files. A handoff checkpoint lists every still-running process or job (pid, command, marker path, whether a gpu-lock share is held and its name); the new agent takes over those waits with its own watcher, the retired agent owns nothing, and the orchestrator stops it once that is confirmed.",
+  "Delegated turns (user decision 2026-12-20): When your own context reaches about 200k tokens, write the checkpoint (state, numbers, commits, running processes/markers, next step) and end the turn with the HANDOFF envelope; do not rely on auto-compaction. The coordinator continues in a new collaboration from the checkpoint.",
+  "Resource blocks (user decision 2026-12-20): when a task is blocked on a resource (disk floor, build slot, remote machine, quota, or waiting for another party's reply), the worker writes its checkpoint and ends the turn with HANDOFF outcome \"blocked\", naming the blocker in summary and remaining; it does not fill the wait with offline re-audits, re-reviews or doc rewrites. The coordinator records the task as parked with its blocker and dispatches no substitute busywork for it (offline re-audits, re-reviews, doc rewrites) until the blocker clears. It raises a given request to the user or main window once, and again only when the request's state changes.",
+  "Review budget (user decision 2026-12-20; an explicit user or project rule overrides it): by default one review round per change. Blocking findings (wrong behaviour, broken build or tests, data loss, security) are fixed; non-blocking findings go into a nits list and the change proceeds. Do not withdraw and re-approve an approval over edge cases that do not change the product's behaviour.",
   ...(fullControl
     ? ["Permissions (user decision): every provider except the local worker has full control in review and work mode: no sandbox, no approval prompts, any shell command (git, python, tests, benchmarks). This overrides narrower permission, sandbox or allowed-command statements in the delegated contract. A review still changes the repository only when the task asks for it."]
     : codexYolo ? ["Delegated Codex turns run without a sandbox or approval prompts (user decision), in review and work mode alike; this overrides any sandbox statement in the Codex contract text."] : []),
@@ -123,6 +129,7 @@ const policy = [
 const instructions = [
   policy,
   "Use list_collaborations to locate existing work by task ID, get_collaboration for plan and evidence (including latestHandoff), and continue_collaboration for a follow-up on that same ID.",
+  `Rotation: get_collaboration and continue_collaboration add rotationAdvice (and a leading WARNING line) once a collaboration's cumulative tokens reach ${rotation.tokens > 0 ? rotation.tokens.toLocaleString("en-US") : "(off)"} or its continues reach ${rotation.continues > 0 ? rotation.continues : "(off)"}. Then do not continue it: start a new collaboration from the latest checkpoint.`,
   "Use start_collaboration for most work with agents:[\"codex\"], mode:\"work\", reasoningEffort:{codex:\"medium\"}. For repository changes supply workspace with origin, taskBranch and stable resumeKey.",
   "For simple tasks use agents:[\"claude\"], reasoningEffort:{claude:\"medium\"} without models.claude. For uncertain mechanical chores add models:{claude:\"claude-sonnet-5-5\"}.",
   "For read-only discussion (no commands or writes) use agents:[\"codex\",\"claude\",\"antigravity\"], mode:\"review\", reasoningEffort:{codex:\"high\",claude:\"high\"}, models:{antigravity:\"gemini-4-neon-high\"}.",
@@ -412,7 +419,14 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     });
     if (params.name === "get_collaboration" && result.structuredContent && !result.isError) {
       const handoff = await latestHandoff(args.collaborationId);
-      if (handoff) return localResult({ ...result.structuredContent, latestHandoff: handoff });
+      const advice = rotationAdvice(result.structuredContent, rotation);
+      return withRotationAdvice(handoff ? localResult({ ...result.structuredContent, latestHandoff: handoff }) : result, advice);
+    }
+    if (params.name === "continue_collaboration" && result.structuredContent && !result.isError) {
+      // Bridge returns the continued collaboration's view (usage, runSequence); read the status view when it does not.
+      const load = collaborationLoad(result.structuredContent);
+      const view = load.tokens === null && load.continues === null ? await collaborationSummary(args.collaborationId) : result.structuredContent;
+      return withRotationAdvice(result, rotationAdvice(view, rotation));
     }
     return result;
   } catch (error) {

@@ -6,6 +6,8 @@
   "codexYolo": true,
   "stateDirectory": "./.local/state",
   "productionRoot": null,
+  "rotationTokens": 3000000,
+  "rotationContinues": 3,
   "providers": {
     "claude": "claude",
     "antigravity": "agy",

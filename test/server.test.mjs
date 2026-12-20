@@ -321,3 +321,46 @@ test("busy work, strict, review and continue bypass FIFO and transfer in place",
   const { result } = await call("continue_collaboration", { collaborationId: "bridge-local", message: "slot fixture" });
   assert.equal(result.structuredContent.turns[0].agent, "local");
 });
+
+test("get and continue warn to rotate past the token or continue threshold, without refusing", async () => {
+  const light = await call("get_collaboration", { collaborationId: "bridge-light" });
+  assert.ok(!light.result.isError);
+  assert.equal(light.result.structuredContent.rotationAdvice, undefined);
+  assert.doesNotMatch(light.result.content[0].text, /rotate/);
+  // 2.9M + 0.1M = 3M cumulative tokens across providers: at the default threshold
+  const heavy = await call("get_collaboration", { collaborationId: "bridge-heavy" });
+  const advice = heavy.result.structuredContent.rotationAdvice;
+  assert.equal(advice.rotate, true);
+  assert.equal(advice.tokens, 3000000);
+  assert.equal(advice.continues, 1);
+  assert.deepEqual(advice.thresholds, { tokens: 3000000, continues: 3 });
+  assert.match(heavy.result.content[0].text, /^WARNING rotate: start a new collaboration from the latest checkpoint instead of continuing \(cumulative 3,000,000 tokens >= 3,000,000\)\.$/);
+  // two continues so far: get stays quiet; the third continue is forwarded and then warns
+  const long = await call("get_collaboration", { collaborationId: "bridge-long" });
+  assert.equal(long.result.structuredContent.rotationAdvice, undefined);
+  const third = await call("continue_collaboration", { collaborationId: "bridge-long", message: "Next." });
+  assert.ok(!third.result.isError);
+  assert.equal(third.forwarded.collaborationId, "bridge-long");
+  assert.equal(third.result.structuredContent.rotationAdvice.continues, 3);
+  assert.match(third.result.content[0].text, /^WARNING rotate: .*\(3 continues >= 3\)\.$/);
+  const continued = await call("continue_collaboration", { collaborationId: "bridge-light", message: "Next." });
+  assert.equal(continued.result.structuredContent.rotationAdvice, undefined);
+  // a continue result without usage or runSequence falls back to the status view
+  const plain = await call("continue_collaboration", { collaborationId: "bridge-work", message: "Next." });
+  assert.ok(!plain.result.isError);
+  assert.equal(plain.result.structuredContent.rotationAdvice, undefined);
+  assert.ok(plain.calls.some(entry => entry.name === "get_collaboration" && entry.arguments.collaborationId === "bridge-work"));
+});
+
+test("policy carries the 200k checkpoint, resource-park and review-budget rules into every task", async () => {
+  const { forwarded } = await call("start_collaboration", { task: "Do it.", mode: "work", agents: ["codex"] });
+  assert.doesNotMatch(forwarded.task, /300k/);
+  assert.match(forwarded.task, /about 200k tokens or more writes that checkpoint/);
+  assert.match(forwarded.task, /When your own context reaches about 200k tokens, write the checkpoint \(state, numbers, commits, running processes\/markers, next step\) and end the turn with the HANDOFF envelope; do not rely on auto-compaction\. The coordinator continues in a new collaboration from the checkpoint\./);
+  assert.match(forwarded.task, /HANDOFF outcome "blocked", naming the blocker/);
+  assert.match(forwarded.task, /dispatches no substitute busywork/);
+  assert.match(forwarded.task, /once, and again only when the request's state changes/);
+  assert.match(forwarded.task, /one review round per change/);
+  const next = await call("continue_collaboration", { collaborationId: "bridge-work", message: "Next." });
+  assert.match(next.forwarded.message, /Review budget/);
+});

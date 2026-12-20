@@ -26,6 +26,10 @@ const collaborations = {
   "bridge-review": { mode: "review", agents: ["claude", "antigravity", "codex"] },
   "bridge-fable": { mode: "review", agents: ["claude", "antigravity", "codex"], models: { claude: "claude-fable-5-2" } },
   "bridge-local": { mode: "work", agents: ["local", "claude"], models: { claude: "claude-sonnet-5-5" } },
+  // rotation fixtures: Bridge's cumulative usage per provider and runSequence (1 + continues)
+  "bridge-light": { mode: "work", agents: ["codex"], usage: { codex: { costUsd: 0, tokens: 150000, turns: 1 } }, runSequence: 1 },
+  "bridge-heavy": { mode: "work", agents: ["codex", "claude"], usage: { codex: { costUsd: 0, tokens: 2900000, turns: 4 }, claude: { costUsd: 0, tokens: 100000, turns: 1 } }, runSequence: 2 },
+  "bridge-long": { mode: "work", agents: ["codex"], usage: { codex: { costUsd: 0, tokens: 400000, turns: 3 } }, runSequence: 3 },
 };
 const server = new Server({ name: "fake-bridge", version: "1.0.0" }, { capabilities: { tools: {} } });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
@@ -40,6 +44,12 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     return { structuredContent: view, content: [{ type: "text", text: JSON.stringify(view) }] };
   }
   const args = params.arguments;
+  const stored = collaborations[args.collaborationId];
+  if (args.message && stored?.runSequence) {
+    // like Bridge: continue_collaboration returns the continued collaboration's view with the next runSequence
+    const view = { id: args.collaborationId, ...stored, runSequence: stored.runSequence + 1 };
+    return { structuredContent: view, content: [{ type: "text", text: JSON.stringify(view) }] };
+  }
   const run = (args.task || args.message || "").startsWith("slot fixture");
   const job = args.message ? { ...collaborations[args.collaborationId], ...args } : args;
   const result = run ? JSON.parse(execFileSync(process.execPath, [
