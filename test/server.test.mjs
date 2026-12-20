@@ -130,34 +130,24 @@ test("continue forwards verification fields for a work collaboration only", asyn
   assert.equal(reviewPlain.forwarded.permissionProfile, undefined);
 });
 
-test("the role policy: L1 local worker then Claude Sonnet, three equal L3 participants (user decisions 2026-12-13)", () => {
+test("Neon schedules medium workers and a high-effort review", () => {
   const instructions = client.getInstructions();
-  assert.match(instructions, /L1 chores \([^)]*\) go first to the local worker \(provider local/);
-  assert.match(instructions, /when it cannot take a task they go to Claude Sonnet \(claude-sonnet-5-5/);
-  assert.match(instructions, /Both are executors only/);
-  assert.match(instructions, /must not design experiments, choose which tests to run, skip tests, change thresholds, or draw conclusions, and the orchestrator verifies their output/);
-  assert.match(instructions, /small GPU jobs that fit beside the resident model are fine \(it runs them with gpu-share MB -- COMMAND/);
-  assert.match(instructions, /anything needing an exclusive gpu-lock share \(benchmarks, speed tests, lsw-apply, deployment, restarts, llama-swap config or model swaps\), a GPU share above the shared headroom, GPU work longer than its 60-minute limit, network or installs goes to Claude Sonnet/);
-  assert.match(instructions, /three equal participants from three model families: Claude Opus \(provider claude without models\.claude, so the configured claude-opus-5-5 at high effort; allowClaudeFable false\), Antigravity \(Neon planner \+ Hydrogen executor\) and Codex Astra \(gpt-6\.3-astra at xhigh\)/);
-  assert.match(instructions, /Fable is not used in any discussion or collaboration \(user decision 2026-12-19\)/);
-  assert.match(instructions, /The Claude seat is an Opus participant dispatched into the collaboration; it is a different role from the Claude Code main window\./);
-  assert.match(instructions, /The main window \(the orchestrator, also the native chair when it hosts the roundtable\) does not propose or vote/);
-  assert.match(instructions, /A collaboration has one Claude seat with one ballot\./);
-  assert.match(instructions, /agents claude, antigravity and codex without models\.claude \(the Claude seat is Opus; never Fable, allowClaudeFable false\)/);
-  assert.match(instructions, /Native chair receipts are not ballots\./);
-  assert.match(instructions, /writes an independent proposal, reviews the others' proposals and implementations/);
-  assert.match(instructions, /Antigravity, Codex Astra and the Opus L3 seat are used only for such hard technical work, never for chores/);
-  assert.match(instructions, /Settle performance disagreements with benchmark data, not votes\./);
-  assert.match(instructions, /The local worker never votes\./);
-  for (const gone of [/gpt-6\.2-sol/, /Codex Sol/, /executor tier/, /two tiers/, /advisor/i, /Fable[^.]*(review(er)? only|gate)/, /four equal/, /counts as Claude's ballot/, /claude-fable/, /standing authorization/, /Fable's/, /Fable \(/]) {
-    assert.doesNotMatch(instructions, gone);
-  }
+  for (const phrase of [
+    "Neon schedules all projects", "neither codes nor researches", "Astra medium handles implementation",
+    'reasoningEffort:{codex:"medium"}', 'reasoningEffort:{claude:"medium"} without models.claude',
+    'models:{claude:"claude-sonnet-5-5"}', 'reasoningEffort:{codex:"high",claude:"high"}',
+    'models:{antigravity:"gemini-4-neon-high"}', "allowClaudeFable false", "record_decision",
+    "One party implements, the others review", "performance disagreements with benchmarks",
+  ]) assert.ok(instructions.includes(phrase), phrase);
+  assert.doesNotMatch(instructions, /L1 chores|at xhigh|only orchestrates/);
 });
 
 test("delegated tasks carry the same role policy", async () => {
   const { forwarded } = await call("start_collaboration", { task: "Design it.", mode: "review", agents: ["codex"] });
   assert.match(forwarded.task, /^Design it\./);
-  assert.match(forwarded.task, /three equal participants/);
+  assert.match(forwarded.task, /Delegated turns must never call llm-collab/);
+  assert.match(forwarded.task, /Never dispatch provider local or Fable/);
+  assert.ok(forwarded.task.includes(client.getInstructions().split("\n").find(line => line.startsWith("Roles ("))));
   assert.doesNotMatch(forwarded.task, /Codex has two tiers/);
 });
 

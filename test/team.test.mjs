@@ -30,7 +30,7 @@ test("one latest ballot per provider, with two votes and a majority", () => {
   assert.equal(voteOutcome([vote("codex", "A", 1)], choices).winner, null);
 });
 
-test("L3 seats: one Claude seat (one ballot, Opus since 2026-12-19), the native chair does not vote, the local worker never votes", () => {
+test("Complex feature review: one Claude seat (one ballot, Opus since 2026-12-19), the native chair does not vote, the local worker never votes", () => {
   // a Claude turn routed to another model family keeps that family as a mark on the seat's ballot
   const fable = (choice, number) => ({ ...vote("claude", choice, number), metadata: { modelRouting: { model: "claude-fable-5-2" } } });
   // one Claude seat: a later Claude ballot replaces an earlier one, never adds to it
@@ -39,7 +39,7 @@ test("L3 seats: one Claude seat (one ballot, Opus since 2026-12-19), the native 
   assert.equal(seat.votes.find(entry => entry.voter === "claude").model, "fable");
   assert.equal(seat.winner, null);
   assert.equal(voteOutcome([vote("local", "A", 1), vote("codex", "A", 2)], choices).winner, null);
-  // the three-family roundtable: Claude Opus, Antigravity, Codex Astra
+  // the three-family roundtable: Opus high, Neon high, Astra high
   const three = voteOutcome([vote("claude", "A", 1), vote("antigravity", "B", 2), vote("codex", "B", 3)], choices);
   assert.equal(three.winner, "B");
   assert.deepEqual(three.votes.map(entry => entry.voter).sort(), ["antigravity", "claude", "codex"]);
