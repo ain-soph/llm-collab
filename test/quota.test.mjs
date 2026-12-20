@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const scratch = await mkdtemp(join(tmpdir(), "llm-collab-quota-"));
 process.env.BRIDGE_COLLABORATION_DIR = scratch;
-const { collectAntigravityQuota, parseAntigravityUsage, parseResetText, quotaFor, readingFromObservation } = await import("../src/team.mjs");
+const { collectAntigravityQuota, parseAntigravityUsage, parseResetText, quotaFor, schedulerRoute, readingFromObservation } = await import("../src/team.mjs");
 
 test.after(async () => {
   await rm(scratch, { recursive: true, force: true });
@@ -209,13 +209,13 @@ const agyUsage = ({ geminiWeek = 0.7480188012123108, gemini5h = 1, thirdParty5h 
 test("agy usage: only the Gemini group's windows count, with reset times and window lengths", () => {
   const parsed = parseAntigravityUsage(agyUsage({ thirdParty5h: 0 }));
   assert.deepEqual(parsed.windows, {
-    "gemini-weekly": { remainingPercent: 74.8, windowMinutes: 10_080, resetsAt: Date.parse("2026-12-14T01:35:47Z"), resetsText: null },
+    "gemini-weekly": { remainingPercent: 0.7480188012123108 * 100, windowMinutes: 10_080, resetsAt: Date.parse("2026-12-14T01:35:47Z"), resetsText: null },
     "gemini-5h": { remainingPercent: 100, windowMinutes: 300, resetsAt: Date.parse("2026-12-14T00:29:04Z"), resetsText: null },
   });
   // An untouched bucket has no reset_time: the window length bounds the reading.
   const observed = Date.parse("2026-12-13T19:30:00Z");
   const reading = readingFromObservation(parseAntigravityUsage(agyUsage({ fiveHourReset: null })), observed);
-  assert.deepEqual(reading.windows.find(window => window.name === "gemini-5h"), { name: "gemini-5h", remainingPercent: 100, resetsAt: observed + 300 * minute });
+  assert.deepEqual(reading.windows.find(window => window.name === "gemini-5h"), { name: "gemini-5h", windowMinutes: 300, remainingPercent: 100, resetsAt: observed + 300 * minute });
   assert.throws(() => parseAntigravityUsage({ ...agyUsage(), status: "ERROR" }), /status ERROR/);
   assert.throws(() => parseAntigravityUsage({ ...agyUsage(), command: { data: { groups: [] } } }), /no Gemini model group/);
   // Anything that looks like a model turn disables probing for good.
@@ -239,7 +239,8 @@ test("antigravity: an exhausted Gemini window blocks until its reset, also when 
   // After the 5-hour reset only the weekly window (74.8%) is still current.
   const afterReset = await quotaFor("antigravity", { collectors: { antigravity: failing }, ...at(Date.parse("2026-12-07T06:43:00Z")) });
   assert.equal(afterReset.status, "ready");
-  assert.equal(afterReset.remainingPercent, 74.8);
+  assert.equal(schedulerRoute([afterReset]), null);
+  assert.equal(afterReset.remainingPercent, 0.7480188012123108 * 100);
 });
 
 test("collectAntigravityQuota runs `agy usage --json` and reports failures", async () => {
@@ -276,4 +277,23 @@ test("the provider wrapper blocks an Antigravity turn at 2% and starts it otherw
   assert.equal(started.status, 0);
   assert.equal(started.stdout.trim(), "ran");
   assert.equal(JSON.parse(await readFile(join(state, "quota-antigravity.json"), "utf8")).source, "live");
+});
+
+test("scheduler follows each agy window independently, including cached readings", async () => {
+  const now = Date.parse("2026-12-13T21:00:00Z");
+  for (const [gemini5h, geminiWeek, low] of [
+    [0.05, 0.03, true], [0.8, 0.02, true], [0.0501, 0.0201, false], [0.9, 0.03, false],
+  ]) {
+    await rm(stateFile("antigravity"), { force: true });
+    const antigravity = () => parseAntigravityUsage(agyUsage({ gemini5h, geminiWeek }));
+    for (const delta of [0, minute / 2, 2 * minute]) {
+      const q = await quotaFor("antigravity", { collectors: { antigravity: delta ? failing : antigravity }, ...at(now + delta) });
+      assert.equal(q.status, low ? "handoff" : "ready");
+      assert.deepEqual(schedulerRoute([q]), low
+        ? { agents: ["codex"], reasoningEffort: { codex: "high" } }
+        : { agents: ["antigravity"], models: { antigravity: "gemini-4-neon-high" } });
+      if (low) assert.equal(schedulerRoute([q, { provider: "codex", status: "handoff" }]), null);
+    }
+  }
+  assert.equal(schedulerRoute([{ provider: "antigravity", status: "unknown" }]), null);
 });

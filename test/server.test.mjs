@@ -133,7 +133,8 @@ test("continue forwards verification fields for a work collaboration only", asyn
 test("Neon schedules medium workers and a high-effort review", () => {
   const instructions = client.getInstructions();
   for (const phrase of [
-    "Neon schedules all projects", "neither codes nor researches", "Astra medium handles implementation",
+    "Neon high schedules all projects", "5-hour remaining <= 5% or weekly remaining <= 2%",
+    'agents:["codex"], reasoningEffort:{codex:"high"}', "Neon resumes when both windows", "neither codes nor researches", "Astra medium handles implementation",
     'reasoningEffort:{codex:"medium"}', 'reasoningEffort:{claude:"medium"} without models.claude',
     'models:{claude:"claude-sonnet-5-5"}', 'reasoningEffort:{codex:"high",claude:"high"}',
     'models:{antigravity:"gemini-4-neon-high"}', "allowClaudeFable false", "record_decision",

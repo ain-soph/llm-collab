@@ -50,7 +50,7 @@ export function parseAntigravityUsage(result) {
       const resetsAt = Date.parse(bucket.reset_time ?? "");
       const name = String(bucket.id || `${group.name}:${bucket.window ?? bucket.name ?? "window"}`);
       windows[name] = {
-        remainingPercent: Math.round(Math.min(1, Math.max(0, fraction)) * 1000) / 10,
+        remainingPercent: Math.min(1, Math.max(0, fraction)) * 100,
         windowMinutes: windowMinutesFor(bucket.window),
         resetsAt: Number.isFinite(resetsAt) ? resetsAt : null,
         resetsText: null,
@@ -108,7 +108,7 @@ const maxAgeMs = 60_000;
 
 // Quota readings (user decision 2026-11-30): a failed probe does not erase what we knew. Every
 // successful reading is kept in the state file with its windows and each window's reset time; while
-// a window has not reached its reset time, its remaining percentage still counts toward the 3%
+// a window has not reached its reset time, its remaining percentage still counts toward the applicable
 // handoff threshold (usage within a window only grows until it resets, so the old reading is an
 // upper bound on what is left). Only when no window of the last reading is still current, or no
 // reading ever succeeded, is the quota unknown; unknown keeps the old behaviour (the turn may
@@ -182,7 +182,11 @@ function readingWindow(name, window, observedAt) {
 // Per-model windows (Claude's "Current week (Fable)", as observation.modelWindows.fable) are kept apart: they gate
 // only that model's turns (quotaFor(provider, { model })), never the provider's other models (2026-12-13).
 export function readingFromObservation(observation, observedAt) {
-  const windows = Object.entries(observation?.windows ?? {}).map(([name, window]) => readingWindow(name, window, observedAt)).filter(Boolean);
+  const windows = Object.entries(observation?.windows ?? {}).map(([name, window]) => {
+    const entry = readingWindow(name, window, observedAt);
+    if (entry && observation.provider === "antigravity") entry.windowMinutes = window.windowMinutes;
+    return entry;
+  }).filter(Boolean);
   if (!windows.length) return null;
   const modelWindows = {};
   for (const [model, window] of Object.entries(observation?.modelWindows ?? {})) {
@@ -218,7 +222,29 @@ function evaluate(provider, record, now, model = null) {
   const base = { provider, checkedAt: record.checkedAt, disabled: Boolean(record.disabled), lastReading: record.lastReading ?? null };
   if (model) base.model = model;
   if (record.error) base.error = record.error;
-  if (record.source === "live") {
+  if (provider === "antigravity" && record.lastReading) {
+    const current = record.lastReading.windows.filter(w => w.resetsAt > now);
+    if (current.length) {
+      // Earlier caches kept bucket IDs but dropped durations.
+      const duration = w => w.windowMinutes ?? windowMinutesFor(w.name.split(/[-:]/).pop());
+      const threshold = w => {
+        const minutes = duration(w);
+        if (minutes === antigravityWindowMinutes["5h"]) return 5;
+        if (minutes === antigravityWindowMinutes.weekly) return 2;
+        return handoffThreshold;
+      };
+      const low = current.find(w => w.remainingPercent <= threshold(w));
+      return {
+        ...base, source: record.source === "live" ? "live" : "last-reading",
+        status: low ? "handoff" : "ready",
+        remainingPercent: low?.remainingPercent ?? Math.min(...current.map(w => w.remainingPercent)),
+        bothWindowsCurrent: Object.values(antigravityWindowMinutes).every(m => current.some(w => duration(w) === m)),
+        handoffWindow: low?.name ?? null,
+        readingAt: record.lastReading.observedAt,
+        validUntil: Math.min(...current.map(w => w.resetsAt)),
+      };
+    }
+  } else if (record.source === "live") {
     const scoped = model ? quotaFromReading(record.lastReading, now, model) : null;
     const remainingPercent = scoped ? scoped.remainingPercent : record.remainingPercent;
     return { ...base, status: statusFrom(remainingPercent), remainingPercent, source: "live", readingAt: record.lastReading?.observedAt ?? record.checkedAt };
@@ -282,6 +308,17 @@ export async function quotaFor(provider, { collectors, now: nowMs, model = null 
   return model ? evaluate(provider, record, now, model) : result;
 }
 
+// Native coordinators consume this route. Never rewrite a delegated review or work seat.
+export function schedulerRoute(quotas) {
+  const agy = quotas.find(q => q.provider === "antigravity");
+  if (agy?.status === "handoff") {
+    if (quotas.some(q => q.provider === "codex" && q.status === "handoff")) return null;
+    return { agents: ["codex"], reasoningEffort: { codex: "high" } };
+  }
+  if (agy?.status !== "ready" || !agy.bothWindowsCurrent) return null;
+  return { agents: ["antigravity"], models: { antigravity: "gemini-4-neon-high" } };
+}
+
 export async function teamStatus() {
   const quotas = await Promise.all(priority.map(provider => quotaFor(provider)));
   // Fable (claude-fable-5-2, provider claude with models.claude) is gated by its own weekly window as well.
@@ -292,6 +329,7 @@ export async function teamStatus() {
   }
   return {
     thresholdPercent: handoffThreshold,
+    scheduler: schedulerRoute(quotas),
     coordinatorPriority: priority,
     coordinatorCandidate: (quotas.find(entry => entry.status === "ready") ?? quotas.find(entry => entry.status === "unknown"))?.provider ?? null,
     quotas,
