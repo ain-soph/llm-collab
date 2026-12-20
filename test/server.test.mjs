@@ -133,14 +133,17 @@ test("continue forwards verification fields for a work collaboration only", asyn
 test("Neon schedules medium workers and a high-effort review", () => {
   const instructions = client.getInstructions();
   for (const phrase of [
-    "Neon high schedules all projects", "5-hour remaining <= 5% or weekly remaining <= 2%",
+    "Each Claude main window (chat session) runs its own Gemini 4 Neon high scheduler instance",
+    "separate agy conversation, rules file, state ledger, watch list and inbox",
+    "Windows never share schedulers or subtasks", "Never dispatch, continue or track another window's work",
+    "Astra high fallback applies independently to each instance", "5-hour remaining <= 5% or weekly remaining <= 2%",
     'agents:["codex"], reasoningEffort:{codex:"high"}', "Neon resumes when both windows", "neither codes nor researches", "Astra medium handles implementation",
     'reasoningEffort:{codex:"medium"}', 'reasoningEffort:{claude:"medium"} without models.claude',
     'models:{claude:"claude-sonnet-5-5"}', 'reasoningEffort:{codex:"high",claude:"high"}',
     'models:{antigravity:"gemini-4-neon-high"}', "allowClaudeFable false", "record_decision",
     "One party implements, the others review", "performance disagreements with benchmarks",
   ]) assert.ok(instructions.includes(phrase), phrase);
-  assert.doesNotMatch(instructions, /L1 chores|at xhigh|only orchestrates/);
+  assert.doesNotMatch(instructions, /schedules all projects|L1 chores|at xhigh|only orchestrates/);
 });
 
 test("delegated tasks carry the same role policy", async () => {
