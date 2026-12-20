@@ -358,6 +358,18 @@ test("get and continue warn to rotate past the token or continue threshold, with
   assert.ok(plain.calls.some(entry => entry.name === "get_collaboration" && entry.arguments.collaborationId === "bridge-work"));
 });
 
+test("server instructions and delegated work share the test efficiency rules", async () => {
+  const { forwarded } = await call("start_collaboration", { task: "Do it.", mode: "work", agents: ["codex"] });
+  for (const text of [client.getInstructions(), forwarded.task]) {
+    for (const phrase of [
+      "Test efficiency (user decision 2026-12-20)", "2–4 build slots", "cargo_run --slot-only --",
+      "only affected tests and corresponding mutants", "full suite once before acceptance",
+      "same tree with the same arguments", "cache them by commit hash",
+      "total test time, parallelism and reasons for reruns",
+    ]) assert.ok(text.includes(phrase), phrase);
+  }
+});
+
 test("policy carries the 200k checkpoint, resource-park and review-budget rules into every task", async () => {
   const { forwarded } = await call("start_collaboration", { task: "Do it.", mode: "work", agents: ["codex"] });
   assert.doesNotMatch(forwarded.task, /300k/);
