@@ -10,11 +10,12 @@ const { values } = parseArgs({
   options: {
     config: { type: "string" },
     check: { type: "boolean", default: false },
+    quota: { type: "boolean", default: false },
     help: { type: "boolean", short: "h", default: false },
   },
 });
 if (values.help) {
-  console.log("Usage: llm-collab [--config PATH] [--check]");
+  console.log("Usage: llm-collab [--config PATH] [--check | --quota]\n  --quota  print provider quotas and the scheduler chain decision as JSON, then exit");
   process.exit(0);
 }
 
@@ -60,6 +61,14 @@ try {
     rotation[name] = String(config[key]);
   }
 
+  // Scheduler chain (team_status.scheduler): a JSON file read on every call; see README.
+  let schedulerConfig = "";
+  if (config.scheduler != null) {
+    if (typeof config.scheduler !== "string" || !config.scheduler.trim()) throw new Error(`scheduler in ${file} must be a file path.`);
+    schedulerConfig = resolve(directory, config.scheduler);
+    if (!existsSync(schedulerConfig)) throw new Error(`scheduler config ${schedulerConfig} does not exist.`);
+  }
+
   if (values.check) {
     console.log("Configuration OK. External Bridge entry and Git workspace verified.");
     process.exit(0);
@@ -88,12 +97,14 @@ try {
     BRIDGE_LLM_COLLAB_CLAUDE: providers.claude,
     BRIDGE_LLM_COLLAB_AGY: providers.antigravity,
     BRIDGE_LLM_COLLAB_CODEX: providers.codex,
+    BRIDGE_LLM_COLLAB_SCHEDULER_CONFIG: schedulerConfig,
     AGENT_BRIDGE_KEEP_MODELS_WARM: "0",
     CODEX_BRIDGE_CODEX_BIN: join(here, "bin/codex"),
     CLAUDE_BIN: join(here, "bin/claude"),
     AGY_BIN: join(here, "bin/antigravity"),
   };
-  const child = spawn(process.execPath, [join(here, "src/server.mjs")], { cwd: workspace, env, stdio: "inherit" });
+  const entry = values.quota ? "src/quota-cli.mjs" : "src/server.mjs";
+  const child = spawn(process.execPath, [join(here, entry)], { cwd: workspace, env, stdio: values.quota ? ["ignore", "inherit", "inherit"] : "inherit" });
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => child.kill(signal));
   child.on("error", error => { console.error(error.message); process.exitCode = 1; });
   child.on("exit", (code, signal) => { process.exitCode = code ?? (signal ? 1 : 0); });

@@ -1,6 +1,7 @@
 import { busy, holder } from "./slot.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -309,18 +310,57 @@ export async function quotaFor(provider, { collectors, now: nowMs, model = null 
   return model ? evaluate(provider, record, now, model) : result;
 }
 
-// Native coordinators consume this route. Never rewrite a delegated review or work seat.
-export function schedulerRoute(quotas) {
-  const agy = quotas.find(q => q.provider === "antigravity");
-  if (agy?.status === "handoff") {
-    if (quotas.some(q => q.provider === "codex" && q.status === "handoff")) return null;
-    return { agents: ["codex"], reasoningEffort: { codex: "high" } };
+// Scheduler chain (user decision 2026-12-20). The scheduler is data: an ordered list of entries of one
+// shape ({ name, reserve, quota: { source, provider }, route, ... }) read from the file named by
+// llm-collab.json "scheduler" (BRIDGE_LLM_COLLAB_SCHEDULER_CONFIG) on every call, so editing it changes
+// team_status.scheduler at once. The first entry whose provider quota is above its reserve wins; an entry
+// above `current` must clear reserve + hysteresis; unknown quota counts as above the reserve. With every
+// entry at or below its reserve the last one is used and `exhausted` is set. No entry is special.
+export function loadSchedulerConfig(file = process.env.BRIDGE_LLM_COLLAB_SCHEDULER_CONFIG) {
+  if (!file) return { config: null, error: "no scheduler config (llm-collab.json \"scheduler\")" };
+  try {
+    const config = JSON.parse(readFileSync(file, "utf8"));
+    if (!Array.isArray(config.schedulers) || !config.schedulers.length) throw new Error("schedulers must be a non-empty list");
+    return { config, error: null };
+  } catch (error) {
+    return { config: null, error: `${file}: ${error.message}` };
   }
-  if (agy?.status !== "ready" || !agy.bothWindowsCurrent) return null;
-  return { agents: ["antigravity"], models: { antigravity: "gemini-4-neon-high" } };
 }
 
-export async function teamStatus() {
+// Lowest remaining percentage over the windows that have not reset yet (null when unknown).
+export function minimumRemaining(quota, now = Date.now()) {
+  if (!quota || quota.status === "unknown") return null;
+  const current = (quota.lastReading?.windows ?? []).filter(w => Number.isFinite(w.resetsAt) && w.resetsAt > now && Number.isFinite(w.remainingPercent));
+  if (current.length) return Math.min(...current.map(w => w.remainingPercent));
+  return Number.isFinite(quota.remainingPercent) ? quota.remainingPercent : null;
+}
+
+export function schedulerChoice(quotas, config, { current = null, now = Date.now() } = {}) {
+  const chain = Array.isArray(config?.schedulers) ? config.schedulers.filter(e => e && typeof e.name === "string") : [];
+  if (!chain.length) return { name: null, route: null, exhausted: false, chain: [] };
+  const position = chain.findIndex(entry => entry.name === current);
+  const hysteresis = Number(config.hysteresis ?? 0) || 0;
+  const rows = chain.map((entry, index) => {
+    const source = entry.quota?.source ?? "none";
+    const provider = entry.quota?.provider ?? null;
+    const observed = source === "llm-collab" ? quotas.find(q => q.provider === provider) : null;
+    const remainingPercent = minimumRemaining(observed, now);
+    const reserve = Number(entry.reserve ?? 0) || 0;
+    const bar = reserve + (position >= 0 && index < position ? hysteresis : 0);
+    const eligible = remainingPercent === null || remainingPercent > bar;
+    return { name: entry.name, label: entry.label ?? entry.name, provider, reserve, bar, remainingPercent, source: observed?.source ?? source, eligible };
+  });
+  const pick = rows.find(row => row.eligible) ?? rows.at(-1);
+  const route = chain.find(entry => entry.name === pick.name).route;
+  return { name: pick.name, route: route ? structuredClone(route) : null, exhausted: !rows.some(row => row.eligible), chain: rows };
+}
+
+// Native coordinators consume this route. Never rewrite a delegated review or work seat.
+export function schedulerRoute(quotas, config = loadSchedulerConfig().config, options) {
+  return schedulerChoice(quotas, config, options).route;
+}
+
+export async function teamStatus({ currentScheduler = null } = {}) {
   const quotas = await Promise.all(priority.map(provider => quotaFor(provider)));
   // Fable (claude-fable-5-2, provider claude with models.claude) is gated by its own weekly window as well.
   const claude = quotas.find(entry => entry.provider === "claude");
@@ -328,9 +368,15 @@ export async function teamStatus() {
     const fable = await quotaFor("claude", { model: "fable" });
     claude.models = { fable: { status: fable.status, remainingPercent: fable.remainingPercent, source: fable.source } };
   }
+  const { config, error: schedulerConfigError } = loadSchedulerConfig();
+  const choice = schedulerChoice(quotas, config, { current: currentScheduler });
   return {
     thresholdPercent: handoffThreshold,
-    scheduler: schedulerRoute(quotas),
+    scheduler: choice.route,
+    schedulerName: choice.name,
+    schedulerExhausted: choice.exhausted,
+    schedulerChain: choice.chain,
+    ...(schedulerConfigError ? { schedulerConfigError } : {}),
     coordinatorPriority: priority,
     coordinatorCandidate: (quotas.find(entry => entry.status === "ready") ?? quotas.find(entry => entry.status === "unknown"))?.provider ?? null,
     quotas,

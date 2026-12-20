@@ -8,7 +8,20 @@ import { fileURLToPath } from "node:url";
 
 const scratch = await mkdtemp(join(tmpdir(), "llm-collab-quota-"));
 process.env.BRIDGE_COLLABORATION_DIR = scratch;
-const { collectAntigravityQuota, parseAntigravityUsage, parseResetText, quotaFor, schedulerRoute, readingFromObservation } = await import("../src/team.mjs");
+const { collectAntigravityQuota, parseAntigravityUsage, parseResetText, quotaFor, schedulerRoute, schedulerChoice, loadSchedulerConfig, readingFromObservation } = await import("../src/team.mjs");
+
+// The scheduler chain shape the llm-serving scheduler config uses (only the fields llm-collab reads).
+const neonRoute = { agents: ["antigravity"], models: { antigravity: "gemini-4-neon-high" } };
+const opusRoute = { agents: ["claude"], models: { claude: "claude-opus-5-5" }, reasoningEffort: { claude: "high" } };
+const astraRoute = { agents: ["codex"], reasoningEffort: { codex: "high" } };
+const chain = {
+  hysteresis: 5,
+  schedulers: [
+    { name: "neon", reserve: 20, quota: { source: "llm-collab", provider: "antigravity" }, route: neonRoute },
+    { name: "opus", reserve: 10, quota: { source: "llm-collab", provider: "claude" }, route: opusRoute },
+    { name: "astra", reserve: 5, quota: { source: "llm-collab", provider: "codex" }, route: astraRoute },
+  ],
+};
 
 test.after(async () => {
   await rm(scratch, { recursive: true, force: true });
@@ -239,7 +252,7 @@ test("antigravity: an exhausted Gemini window blocks until its reset, also when 
   // After the 5-hour reset only the weekly window (74.8%) is still current.
   const afterReset = await quotaFor("antigravity", { collectors: { antigravity: failing }, ...at(Date.parse("2026-12-07T06:43:00Z")) });
   assert.equal(afterReset.status, "ready");
-  assert.equal(schedulerRoute([afterReset]), null);
+  assert.deepEqual(schedulerRoute([afterReset], chain), neonRoute);
   assert.equal(afterReset.remainingPercent, 0.7480188012123108 * 100);
 });
 
@@ -279,21 +292,55 @@ test("the provider wrapper blocks an Antigravity turn at 2% and starts it otherw
   assert.equal(JSON.parse(await readFile(join(state, "quota-antigravity.json"), "utf8")).source, "live");
 });
 
-test("scheduler follows each agy window independently, including cached readings", async () => {
+test("scheduler chain: every agy window counts, cached readings included, reserves per entry", async () => {
   const now = Date.parse("2026-12-13T21:00:00Z");
   for (const [gemini5h, geminiWeek, low] of [
-    [0.05, 0.03, true], [0.8, 0.02, true], [0.0501, 0.0201, false], [0.9, 0.03, false],
+    [0.20, 0.9, true], [0.8, 0.02, true], [0.8, 0.20, true], [0.2001, 0.2001, false], [0.9, 0.3, false],
   ]) {
     await rm(stateFile("antigravity"), { force: true });
     const antigravity = () => parseAntigravityUsage(agyUsage({ gemini5h, geminiWeek }));
     for (const delta of [0, minute / 2, 2 * minute]) {
       const q = await quotaFor("antigravity", { collectors: { antigravity: delta ? failing : antigravity }, ...at(now + delta) });
-      assert.equal(q.status, low ? "handoff" : "ready");
-      assert.deepEqual(schedulerRoute([q]), low
-        ? { agents: ["codex"], reasoningEffort: { codex: "high" } }
-        : { agents: ["antigravity"], models: { antigravity: "gemini-4-neon-high" } });
-      if (low) assert.equal(schedulerRoute([q, { provider: "codex", status: "handoff" }]), null);
+      const claude = { provider: "claude", status: "ready", remainingPercent: 42 };
+      assert.deepEqual(schedulerRoute([q, claude], chain, { now: now + delta }), low ? opusRoute : neonRoute);
     }
   }
-  assert.equal(schedulerRoute([{ provider: "antigravity", status: "unknown" }]), null);
+});
+
+test("scheduler chain: reserves, unknown quota, hysteresis, exhaustion", () => {
+  const quotas = (agy, claude, codex) => [
+    { provider: "antigravity", status: agy === null ? "unknown" : "ready", remainingPercent: agy },
+    { provider: "claude", status: claude === null ? "unknown" : "ready", remainingPercent: claude },
+    { provider: "codex", status: codex === null ? "unknown" : "ready", remainingPercent: codex },
+  ];
+  assert.equal(schedulerChoice(quotas(21, 50, 50), chain).name, "neon");
+  assert.equal(schedulerChoice(quotas(20, 50, 50), chain).name, "opus");
+  assert.equal(schedulerChoice(quotas(20, 10, 50), chain).name, "astra");
+  assert.equal(schedulerChoice(quotas(null, 10, 50), chain).name, "neon");   // unknown = above reserve
+  // Moving back up needs reserve + hysteresis; staying needs only the reserve.
+  assert.equal(schedulerChoice(quotas(24, 50, 50), chain, { current: "opus" }).name, "opus");
+  assert.equal(schedulerChoice(quotas(26, 50, 50), chain, { current: "opus" }).name, "neon");
+  assert.equal(schedulerChoice(quotas(21, 50, 50), chain, { current: "neon" }).name, "neon");
+  const none = schedulerChoice(quotas(1, 2, 3), chain, { current: "astra" });
+  assert.deepEqual([none.name, none.exhausted, none.route], ["astra", true, astraRoute]);
+  assert.deepEqual(none.chain.map(row => [row.name, row.bar, row.eligible]), [["neon", 25, false], ["opus", 15, false], ["astra", 5, false]]);
+  // Order is data: Astra first.
+  const reordered = { ...chain, schedulers: [chain.schedulers[2], chain.schedulers[0]] };
+  assert.equal(schedulerChoice(quotas(90, 50, 6), reordered).name, "astra");
+  assert.equal(schedulerChoice(quotas(90, 50, 5), reordered).name, "neon");
+  assert.equal(schedulerRoute(quotas(90, 50, 50), null), null);
+  // The windows that have not reset count, not only the summary percentage.
+  const reading = { windows: [{ name: "week", remainingPercent: 9, resetsAt: Date.now() + 3600e3 }, { name: "old", remainingPercent: 1, resetsAt: 1 }] };
+  assert.equal(schedulerChoice([{ provider: "claude", status: "ready", remainingPercent: 40, lastReading: reading }], chain, { current: "opus" }).chain[1].remainingPercent, 9);
+});
+
+test("scheduler config is read from its file on every call", async () => {
+  const file = join(scratch, "scheduler.json");
+  await writeFile(file, JSON.stringify(chain));
+  assert.deepEqual(loadSchedulerConfig(file).config, chain);
+  await writeFile(file, JSON.stringify({ ...chain, schedulers: [chain.schedulers[1]] }));
+  assert.deepEqual(loadSchedulerConfig(file).config.schedulers.map(e => e.name), ["opus"]);
+  await writeFile(file, "{");
+  assert.match(loadSchedulerConfig(file).error, /scheduler\.json/);
+  assert.match(loadSchedulerConfig("").error, /no scheduler config/);
 });

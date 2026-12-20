@@ -139,11 +139,14 @@ test("continue forwards verification fields for a work collaboration only", asyn
 test("Neon schedules medium workers and a high-effort review", () => {
   const instructions = client.getInstructions();
   for (const phrase of [
-    "Each Claude main window (chat session) runs its own Gemini 4 Neon high scheduler instance",
-    "separate agy conversation, rules file, state ledger, watch list and inbox",
+    "Each Claude main window (chat session) runs its own scheduler instance",
+    "separate provider session, rules file, state ledger, watch list and inbox",
     "Windows never share schedulers or subtasks", "Never dispatch, continue or track another window's work",
-    "Astra high fallback applies independently to each instance", "5-hour remaining <= 5% or weekly remaining <= 2%",
-    'agents:["codex"], reasoningEffort:{codex:"high"}', "Neon resumes when both windows", "neither codes nor researches", "Astra medium handles implementation",
+    "The scheduler chain applies independently to each instance", "first entry of the ordered chain whose quota is above its reserve",
+    "more than 20% left, keeping the last 20% for important multi-party discussions",
+    "model claude-opus-5-5, effort high) while every Claude window has more than 10% left, keeping the last 10% for the user's chat windows",
+    "GPT 6.3 Astra high (codex) above 5%, the last resort", "5 points more than the reserve", "schedulerExhausted",
+    "read on every call", "neither codes nor researches", "Astra medium handles implementation",
     'reasoningEffort:{codex:"medium"}', 'reasoningEffort:{claude:"medium"} without models.claude',
     'models:{claude:"claude-sonnet-5-5"}', 'reasoningEffort:{codex:"high",claude:"high"}',
     'models:{antigravity:"gemini-4-neon-high"}', "allowClaudeFable false", "record_decision",
